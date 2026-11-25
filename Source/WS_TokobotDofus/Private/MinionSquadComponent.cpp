@@ -256,6 +256,8 @@ void UMinionStance_Follow::EvaluateFormationAndAvoidance()
 		bForceNextUpdate = true;
 	}
 
+	Squad->UpdateCachedAvailability(ReachableIndices.Num());
+
 	// Stationary pivot freeze: only treat anchor as moved on actual player TRANSLATION (not in-place aiming rotation)
 	const bool bPlayerTranslated =
 		FVector::DistSquared(PlayerNavLoc, LastAnchorLocation) >= FMath::Square(Squad->AnchorMoveThreshold);
@@ -1932,6 +1934,157 @@ void UMinionStance_CarryRush::TickStance(float DeltaTime)
 // MAIN UMinionSquadComponent IMPLEMENTATION
 // ============================================================================
 
+namespace MinionWheelInternal
+{
+	// Single source of truth for wheel ordering (change order here without touching the UENUM)
+	static constexpr EMinionSquadStance WheelOrder[] =
+	{
+		EMinionSquadStance::Follow,
+		EMinionSquadStance::AttackWhip,
+		EMinionSquadStance::CarryRush
+	};
+	static constexpr int32 WheelCount = UE_ARRAY_COUNT(WheelOrder);
+}
+
+bool UMinionSquadComponent::CycleSquadStance(int32 Step)
+{
+	if (Step == 0)
+	{
+		return false;
+	}
+
+	int32 CurrentIndex = 0;
+	for (int32 i = 0; i < MinionWheelInternal::WheelCount; ++i)
+	{
+		if (MinionWheelInternal::WheelOrder[i] == CurrentStance)
+		{
+			CurrentIndex = i;
+			break;
+		}
+	}
+
+	const int32 NextIndex = ((CurrentIndex + Step) % MinionWheelInternal::WheelCount + MinionWheelInternal::WheelCount) % MinionWheelInternal::WheelCount;
+	const int32 NormalizedDir = (Step > 0) ? 1 : -1;
+
+	return SetSquadStanceInternal(MinionWheelInternal::WheelOrder[NextIndex], NormalizedDir);
+}
+
+bool UMinionSquadComponent::SetSquadStance(EMinionSquadStance NewStance)
+{
+	// StepDirection = 0 signals a direct/forced change (e.g. Carry Jump or Whip walk-in timeout)
+	return SetSquadStanceInternal(NewStance, 0);
+}
+
+bool UMinionSquadComponent::SetSquadStanceInternal(EMinionSquadStance NewStance, int32 StepDirection)
+{
+	if (CurrentStance == NewStance && ActiveStanceObject != nullptr)
+	{
+		return true;
+	}
+
+	TArray<TObjectPtr<AActor>> ValidReachableMinions;
+	TArray<TScriptInterface<IMinionAgentInterface>> ValidReachableInterfaces;
+
+	if (NewStance != EMinionSquadStance::Follow)
+	{
+		PruneInvalidMinions();
+		const int32 ReachableCount = GatherReachableMinionsForStance(ValidReachableMinions, ValidReachableInterfaces);
+		UpdateCachedAvailability(ReachableCount);
+
+		if (ReachableCount < MinReachableMinionsForSpecialStance)
+		{
+			BroadcastDebug(
+				FString::Printf(TEXT("Cannot shift stance: Only %d/%d minions can reach player (Need at least %d)!"),
+					ReachableCount, ActiveMinions.Num(), MinReachableMinionsForSpecialStance),
+				FColor::Red,
+				2.5f);
+
+			OnFormationWheelRejected.Broadcast(NewStance, StepDirection, ReachableCount, MinReachableMinionsForSpecialStance);
+			return false;
+		}
+	}
+
+	const EMinionSquadStance PreviousStance = CurrentStance;
+
+	if (ActiveStanceObject)
+	{
+		ActiveStanceObject->OnExitStance();
+	}
+
+	CurrentStance = NewStance;
+
+	if (CurrentStance == EMinionSquadStance::Follow)
+	{
+		StanceMinions.Empty();
+		StanceMinionInterfaces.Empty();
+		ActiveStanceObject = FollowStanceInstance;
+	}
+	else
+	{
+		StanceMinions = MoveTemp(ValidReachableMinions);
+		StanceMinionInterfaces = MoveTemp(ValidReachableInterfaces);
+
+		for (AActor* MinionActor : ActiveMinions)
+		{
+			if (IsValid(MinionActor) && !StanceMinions.Contains(MinionActor))
+			{
+				if (APawn* MinionPawn = Cast<APawn>(MinionActor))
+				{
+					if (AAIController* AICon = Cast<AAIController>(MinionPawn->GetController()))
+					{
+						AICon->StopMovement();
+					}
+				}
+			}
+		}
+
+		ActiveStanceObject = (CurrentStance == EMinionSquadStance::AttackWhip)
+			? Cast<UMinionStanceBase>(WhipStanceInstance)
+			: Cast<UMinionStanceBase>(CarryRushStanceInstance);
+	}
+
+	if (ActiveStanceObject)
+	{
+		SetComponentTickEnabled(ActiveStanceObject->RequiresComponentTick());
+		ActiveStanceObject->OnEnterStance();
+	}
+
+	OnSquadStanceChanged.Broadcast(CurrentStance);
+	OnFormationWheelChanged.Broadcast(PreviousStance, CurrentStance, StepDirection);
+	return true;
+}
+
+void UMinionSquadComponent::UpdateCachedAvailability(int32 ReachableCount)
+{
+	const bool bAvailable = (ReachableCount >= MinReachableMinionsForSpecialStance);
+	if (bAvailable != bLastSpecialStancesAvailable || ReachableCount != LastBroadcastReachableCount)
+	{
+		bLastSpecialStancesAvailable = bAvailable;
+		LastBroadcastReachableCount = ReachableCount;
+		OnFormationAvailabilityChanged.Broadcast(bAvailable, ReachableCount, MinReachableMinionsForSpecialStance);
+	}
+}
+
+void UMinionSquadComponent::GetFormationWheelState(
+	EMinionSquadStance& OutCurrentStance,
+	bool& bOutSpecialStancesAvailable,
+	int32& OutReachableMinions,
+	int32& OutRequiredMinions) const
+{
+	OutCurrentStance = CurrentStance;
+	OutRequiredMinions = MinReachableMinionsForSpecialStance;
+
+	// If cached from timer, return instantly without running synchronous NavMesh queries
+	if (LastBroadcastReachableCount >= 0)
+	{
+		OutReachableMinions = LastBroadcastReachableCount;
+		bOutSpecialStancesAvailable = bLastSpecialStancesAvailable;
+		return;
+	}
+
+	bOutSpecialStancesAvailable = CanEnterSpecialStance(OutReachableMinions);
+}
+
 UMinionSquadComponent::UMinionSquadComponent()
 {
 	PrimaryComponentTick.bCanEverTick = true;
@@ -2223,82 +2376,6 @@ bool UMinionSquadComponent::CanEnterSpecialStance(int32& OutReachableMinionCount
 	return OutReachableMinionCount >= MinReachableMinionsForSpecialStance;
 }
 
-bool UMinionSquadComponent::SetSquadStance(EMinionSquadStance NewStance)
-{
-	if (CurrentStance == NewStance && ActiveStanceObject != nullptr)
-	{
-		return true;
-	}
-
-	// Gate special stances (AttackWhip and CarryRush):
-	// Only minions with a complete path to the player can join, and at least MinReachableMinionsForSpecialStance (4) are required!
-	TArray<TObjectPtr<AActor>> ValidReachableMinions;
-	TArray<TScriptInterface<IMinionAgentInterface>> ValidReachableInterfaces;
-
-	if (NewStance != EMinionSquadStance::Follow)
-	{
-		PruneInvalidMinions();
-		const int32 ReachableCount = GatherReachableMinionsForStance(ValidReachableMinions, ValidReachableInterfaces);
-
-		if (ReachableCount < MinReachableMinionsForSpecialStance)
-		{
-			BroadcastDebug(
-				FString::Printf(TEXT("Cannot shift stance: Only %d/%d minions can reach player (Need at least %d)!"),
-					ReachableCount, ActiveMinions.Num(), MinReachableMinionsForSpecialStance),
-				FColor::Red,
-				2.5f);
-			return false;
-		}
-	}
-
-	if (ActiveStanceObject)
-	{
-		ActiveStanceObject->OnExitStance();
-	}
-
-	CurrentStance = NewStance;
-
-	if (CurrentStance == EMinionSquadStance::Follow)
-	{
-		StanceMinions.Empty();
-		StanceMinionInterfaces.Empty();
-		ActiveStanceObject = FollowStanceInstance;
-	}
-	else
-	{
-		// Populate StanceMinions with ONLY the reachable minions!
-		StanceMinions = MoveTemp(ValidReachableMinions);
-		StanceMinionInterfaces = MoveTemp(ValidReachableInterfaces);
-
-		// Stop any unreachable minions so they remain waiting calmly on their island
-		for (AActor* MinionActor : ActiveMinions)
-		{
-			if (IsValid(MinionActor) && !StanceMinions.Contains(MinionActor))
-			{
-				if (APawn* MinionPawn = Cast<APawn>(MinionActor))
-				{
-					if (AAIController* AICon = Cast<AAIController>(MinionPawn->GetController()))
-					{
-						AICon->StopMovement();
-					}
-				}
-			}
-		}
-
-		ActiveStanceObject = (CurrentStance == EMinionSquadStance::AttackWhip)
-			? Cast<UMinionStanceBase>(WhipStanceInstance)
-			: Cast<UMinionStanceBase>(CarryRushStanceInstance);
-	}
-
-	if (ActiveStanceObject)
-	{
-		SetComponentTickEnabled(ActiveStanceObject->RequiresComponentTick());
-		ActiveStanceObject->OnEnterStance();
-	}
-
-	OnSquadStanceChanged.Broadcast(CurrentStance);
-	return true;
-}
 
 EMinionSquadStance UMinionSquadComponent::ToggleSquadStance()
 {

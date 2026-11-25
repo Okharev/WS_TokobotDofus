@@ -459,6 +459,28 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(
 	AActor*, ClashedOpponent,
 	FVector, RecoilVelocity);
 
+/** StepDirection: +1 = Forward, -1 = Backward, 0 = Direct / Forced (e.g., Carry Jump exit). */
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(
+	FOnFormationWheelChangedSignature,
+	EMinionSquadStance, PreviousStance,
+	EMinionSquadStance, NewStance,
+	int32, StepDirection);
+
+/** Fired when a wheel shift is blocked (airborne or < MinReachableMinionsForSpecialStance). */
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_FourParams(
+	FOnFormationWheelRejectedSignature,
+	EMinionSquadStance, RequestedStance,
+	int32, StepDirection,
+	int32, ReachableMinions,
+	int32, RequiredMinions);
+
+/** Edge-triggered update for greying out Whip / Carry slots on the wheel without Tick. */
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(
+	FOnFormationAvailabilityChangedSignature,
+	bool, bSpecialStancesAvailable,
+	int32, ReachableMinions,
+	int32, RequiredMinions);
+
 UCLASS(ClassGroup=(Custom), meta=(BlueprintSpawnableComponent))
 class WS_TOKOBOTDOFUS_API UMinionSquadComponent : public USceneComponent, public IRushClashInterface
 {
@@ -634,6 +656,37 @@ public:
 	/** Fires when Carry Rush cancels head-on against a rushing enemy (e.g., Boar). Bind clash VFX/SFX/Anim here. */
 	UPROPERTY(BlueprintAssignable, Category = "PikminSquad|Events")
 	FOnCarryRushClashedSignature OnCarryRushClashed;
+	
+	// ~Begin Formation Wheel UI Events
+	UPROPERTY(BlueprintAssignable, Category = "PikminSquad|UI")
+	FOnFormationWheelChangedSignature OnFormationWheelChanged;
+
+	UPROPERTY(BlueprintAssignable, Category = "PikminSquad|UI")
+	FOnFormationWheelRejectedSignature OnFormationWheelRejected;
+
+	UPROPERTY(BlueprintAssignable, Category = "PikminSquad|UI")
+	FOnFormationAvailabilityChangedSignature OnFormationAvailabilityChanged;
+	// ~End Formation Wheel UI Events
+
+	// ~Begin Formation Wheel API
+	/** Cycles the wheel forward (+1) or backward (-1), wrapping seamlessly around Follow <-> AttackWhip <-> CarryRush. */
+	UFUNCTION(BlueprintCallable, Category = "PikminSquad|Wheel")
+	bool CycleSquadStance(int32 Step);
+
+	UFUNCTION(BlueprintCallable, Category = "PikminSquad|Wheel")
+	bool CycleSquadStanceNext() { return CycleSquadStance(1); }
+
+	UFUNCTION(BlueprintCallable, Category = "PikminSquad|Wheel")
+	bool CycleSquadStancePrevious() { return CycleSquadStance(-1); }
+
+	/** Call once in UMG Event Construct to sync initial widget visuals before any events fire. */
+	UFUNCTION(BlueprintPure, Category = "PikminSquad|UI")
+	void GetFormationWheelState(
+		EMinionSquadStance& OutCurrentStance,
+		bool& bOutSpecialStancesAvailable,
+		int32& OutReachableMinions,
+		int32& OutRequiredMinions) const;
+	// ~End Formation Wheel API
 
 	// ~Begin IRushClashInterface
 	virtual bool IsCarryRushing_Implementation() const override;
@@ -700,6 +753,13 @@ protected:
 	bool bPrintDebugToScreen = true;
 
 private:
+	
+	bool SetSquadStanceInternal(EMinionSquadStance NewStance, int32 StepDirection);
+	void UpdateCachedAvailability(int32 ReachableCount);
+
+	bool bLastSpecialStancesAvailable = false;
+	int32 LastBroadcastReachableCount = -1;
+	
 	int32 PruneInvalidMinions();
 	int32 PruneInvalidStanceMinions();
 
