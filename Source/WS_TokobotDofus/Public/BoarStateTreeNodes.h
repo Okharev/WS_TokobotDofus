@@ -47,6 +47,34 @@ struct FBoarStatusEvaluatorInstanceData
 
 	UPROPERTY(EditAnywhere, Category = Output)
 	bool bIsStunnedVulnerable = false;
+	
+	UPROPERTY(EditAnywhere, Category = Output)
+	bool bIsArmoredStunned = false;
+};
+
+USTRUCT()
+struct FBoarArmoredStunnedTaskInstanceData
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, Category = Context)
+	TObjectPtr<ABoarAIController> AIController = nullptr;
+
+	UPROPERTY(EditAnywhere, Category = Context)
+	TObjectPtr<ABoarEnemyCharacter> BoarPawn = nullptr;
+};
+
+USTRUCT(meta = (DisplayName = "Boar Armored Stunned", Category = "Boar AI"))
+struct WS_TOKOBOTDOFUS_API FBoarArmoredStunnedTask : public FStateTreeTaskCommonBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FBoarArmoredStunnedTaskInstanceData;
+
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context,
+										   const FStateTreeTransitionResult& Transition) const override;
+	virtual EStateTreeRunStatus Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const override;
 };
 
 USTRUCT(meta = (DisplayName = "Boar Status Evaluator", Category = "Boar AI"))

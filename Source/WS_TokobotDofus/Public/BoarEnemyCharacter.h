@@ -22,6 +22,8 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FBoarStunChangedSignature, bool, bIs
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FBoarHitDeflectedSignature, const FCombatHitPayload&, DeflectedPayload);
 
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FBoarArmoredStunChangedSignature, bool, bIsArmoredStunned);
+
 UCLASS(Blueprintable)
 class WS_TOKOBOTDOFUS_API ABoarEnemyCharacter : public ACharacter, public IHitReactableInterface
 {
@@ -70,6 +72,18 @@ public:
 
 	UPROPERTY(BlueprintAssignable, Category = "Boar|Events")
 	FBoarHitDeflectedSignature OnHitDeflected;
+	
+	UFUNCTION(BlueprintCallable, Category = "Boar|Combat")
+	void StunArmored(float Duration);
+
+	UFUNCTION(BlueprintCallable, Category = "Boar|Combat")
+	void ClearArmoredStun();
+	
+	UPROPERTY(BlueprintAssignable, Category = "Boar|Events")
+	FBoarArmoredStunChangedSignature OnArmoredStunChanged;
+
+	UFUNCTION(BlueprintPure, Category = "Boar|Combat")
+	bool IsArmoredStunned() const;
 
 protected:
 	// --- Optional Blueprint Hooks in BP_BoarEnemy ---
@@ -93,6 +107,9 @@ protected:
 	UFUNCTION(BlueprintImplementableEvent, Category = "Boar|Events", meta = (DisplayName = "On Rush Hit Player"))
 	void BP_OnRushHitPlayer(AActor* HitActor, float DamageDealt);
 
+	UFUNCTION(BlueprintImplementableEvent, Category = "Boar|Events", meta = (DisplayName = "On Armored Stun Changed"))
+	void BP_OnArmoredStunChanged(bool bIsArmoredStunned);
+	
 	// --- Components ---
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Boar|Components")
 	TObjectPtr<UHeartHealthComponent> HealthComp;
@@ -126,6 +143,9 @@ private:
 
 	UFUNCTION()
 	void HandleRushHitPlayer(AActor* HitActor, float DamageDealt);
+	
+	UFUNCTION()
+	void HandleArmoredStunChanged(bool bIsStunned);
 
 	void UpdateAnimTelemetry();
 };

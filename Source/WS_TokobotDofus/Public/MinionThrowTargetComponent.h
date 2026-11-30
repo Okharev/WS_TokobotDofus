@@ -93,6 +93,9 @@ public:
 	FVector GetSlotWorldLocation(int32 SlotIndex) const;
 
 	FTransform GetSlotWorldTransform(int32 SlotIndex) const;
+	
+	UFUNCTION(BlueprintPure, Category = "MinionThrow")
+	float GetTimedLatchDuration() const { return TimedLatchDuration; }
 
 	/** Reserves a slot immediately on launch so rapid-tapping never over-sends minions to a full target. */
 	bool TryReserveSlot(AActor* IncomingMinion, int32& OutSlotIndex);

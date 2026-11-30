@@ -7,12 +7,45 @@
 #include "NavigationSystem.h"
 #include "GameFramework/CharacterMovementComponent.h"
 
+EStateTreeRunStatus FBoarArmoredStunnedTask::EnterState(
+	FStateTreeExecutionContext& Context,
+	const FStateTreeTransitionResult& Transition) const
+{
+	const FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
+	if (!InstanceData.BoarPawn || !InstanceData.BoarPawn->IsArmoredStunned())
+	{
+		return EStateTreeRunStatus::Succeeded;
+	}
+
+	if (InstanceData.AIController)
+	{
+		InstanceData.AIController->StopMovement();
+	}
+
+	return EStateTreeRunStatus::Running;
+}
+
+EStateTreeRunStatus FBoarArmoredStunnedTask::Tick(
+	FStateTreeExecutionContext& Context,
+	const float DeltaTime) const
+{
+	const FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
+	if (!InstanceData.BoarPawn || !InstanceData.BoarPawn->IsArmoredStunned())
+	{
+		return EStateTreeRunStatus::Succeeded;
+	}
+
+	return EStateTreeRunStatus::Running;
+}
+
 // ----------------------------------------------------------------------------
 // FBoarStatusEvaluator
 // ----------------------------------------------------------------------------
 void FBoarStatusEvaluator::Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const
 {
 	FInstanceDataType& Data = Context.GetInstanceData(*this);
+	
+	
 	if (!Data.AIController || !Data.BoarPawn)
 	{
 		return;
@@ -27,7 +60,8 @@ void FBoarStatusEvaluator::Tick(FStateTreeExecutionContext& Context, const float
 	Data.bOutsidePatrolZone = Data.DistanceToSpawn > Tuning.PatrolRadius;
 	Data.PostRushRecoveryDuration = Tuning.PostRushRecoveryDuration;
 	Data.bIsStunnedVulnerable = RushComp ? RushComp->IsStunnedVulnerable() : false;
-
+	Data.bIsArmoredStunned = Data.BoarPawn ? Data.BoarPawn->IsArmoredStunned() : false;
+	
 	AActor* CurrentTarget = Data.AIController->GetTargetActor();
 	if (!IsValid(CurrentTarget))
 	{
