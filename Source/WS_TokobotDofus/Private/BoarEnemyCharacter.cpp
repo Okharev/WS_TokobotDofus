@@ -71,6 +71,7 @@ void ABoarEnemyCharacter::BeginPlay()
 		RushComp->OnStunVulnerabilityChanged.AddUniqueDynamic(
 			this, &ABoarEnemyCharacter::HandleStunVulnerabilityChanged);
 		RushComp->OnRushHitPlayer.AddUniqueDynamic(this, &ABoarEnemyCharacter::HandleRushHitPlayer);
+		RushComp->OnArmoredStunChanged.AddUniqueDynamic(this, &ABoarEnemyCharacter::HandleArmoredStunChanged);
 	}
 
 	if (HealthComp)
@@ -106,7 +107,8 @@ void ABoarEnemyCharacter::UpdateAnimTelemetry()
 	AnimState.bIsChargingUp = RushComp ? RushComp->IsChargingUp() : false;
 	AnimState.bIsRushing = RushComp ? RushComp->IsRushing() : false;
 	AnimState.bIsStunnedVulnerable = RushComp ? RushComp->IsStunnedVulnerable() : false;
-
+	AnimState.bIsArmoredStunned = RushComp ? RushComp->IsArmoredStunned() : false;
+	
 	if (Tuning.bDrawDebugTraces && GetWorld())
 	{
 		const int32 CurHearts = HealthComp ? HealthComp->GetCurrentHearts() : -1;
@@ -169,6 +171,27 @@ void ABoarEnemyCharacter::SetAIState(EBoarAIState NewState)
 
 	OnAIStateChanged.Broadcast(OldState, NewState);
 	BP_OnAIStateChanged(OldState, NewState);
+}
+
+void ABoarEnemyCharacter::StunArmored(float Duration)
+{
+	if (RushComp && HealthComp && HealthComp->IsAlive())
+	{
+		RushComp->EnterArmoredStun(Duration);
+	}
+}
+
+void ABoarEnemyCharacter::ClearArmoredStun()
+{
+	if (RushComp)
+	{
+		RushComp->EndArmoredStun();
+	}
+}
+
+bool ABoarEnemyCharacter::IsArmoredStunned() const
+{
+	return RushComp ? RushComp->IsArmoredStunned() : false;
 }
 
 // ============================================================================
@@ -270,10 +293,16 @@ void ABoarEnemyCharacter::HandleRushHitPlayer(AActor* HitActor, float DamageDeal
 	BP_OnRushHitPlayer(HitActor, DamageDealt);
 }
 
+void ABoarEnemyCharacter::HandleArmoredStunChanged(bool bIsStunned)
+{
+	AnimState.bIsArmoredStunned = bIsStunned;
+	OnArmoredStunChanged.Broadcast(bIsStunned);
+	BP_OnArmoredStunChanged(bIsStunned);
+}
+
 void ABoarEnemyCharacter::HandleStaggerChanged(bool bIsStaggered)
 {
-	// Interrupt ChargeUp if hit-staggered, but NEVER cancel the post-clash StunnedVulnerable window
-	if (bIsStaggered && RushComp && !RushComp->IsStunnedVulnerable())
+	if (bIsStaggered && RushComp && !RushComp->IsStunned())
 	{
 		RushComp->CancelActiveAction();
 		if (UCharacterMovementComponent* MoveComp = GetCharacterMovement())
@@ -289,6 +318,7 @@ void ABoarEnemyCharacter::HandleDeath(const FCombatHitPayload& KillingHit)
 	{
 		RushComp->CancelActiveAction();
 		RushComp->EndStunnedVulnerable();
+		RushComp->EndArmoredStun();
 	}
 
 	SetActorTickEnabled(false);

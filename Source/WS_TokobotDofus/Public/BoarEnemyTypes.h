@@ -143,6 +143,9 @@ struct FBoarAnimState
 
 	UPROPERTY(BlueprintReadOnly, Category = "Boar|Animation")
 	float GroundSpeed = 0.f;
+	
+	UPROPERTY(BlueprintReadOnly, Category = "Boar|Animation")
+	bool bIsArmoredStunned = false;
 
 	/** 0.0 (Idle) to 1.0 (Full Rush Speed). Useful for Locomotion BlendSpaces. */
 	UPROPERTY(BlueprintReadOnly, Category = "Boar|Animation")

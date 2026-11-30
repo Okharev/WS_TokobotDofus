@@ -33,6 +33,7 @@ void UBoarRushComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().ClearTimer(StunTimerHandle);
+		World->GetTimerManager().ClearTimer(ArmoredStunTimerHandle);
 	}
 
 	Super::EndPlay(EndPlayReason);
@@ -53,7 +54,7 @@ float UBoarRushComponent::GetRushProgressAlpha() const
 
 bool UBoarRushComponent::StartChargeUp(AActor* Target)
 {
-	if (!Tuning || !OwnerChar.IsValid() || !IsValid(Target) || bIsStunnedVulnerable)
+	if (!Tuning || !OwnerChar.IsValid() || !IsValid(Target) || IsStunned())
 	{
 		return false;
 	}
@@ -136,7 +137,7 @@ void UBoarRushComponent::TickChargeUp(float DeltaTime)
 
 bool UBoarRushComponent::ExecuteRush()
 {
-	if (!Tuning || !OwnerChar.IsValid() || bIsStunnedVulnerable)
+	if (!Tuning || !OwnerChar.IsValid() || IsStunned())
 	{
 		return false;
 	}
@@ -655,4 +656,57 @@ void UBoarRushComponent::EndStunnedVulnerable()
 	}
 
 	OnStunVulnerabilityChanged.Broadcast(false);
+}
+
+void UBoarRushComponent::EnterArmoredStun(float Duration)
+{
+	UWorld* World = GetWorld();
+	// Do not downgrade an active post-clash vulnerability window
+	if (!World || Duration <= 0.f || bIsStunnedVulnerable)
+	{
+		return;
+	}
+
+	CancelActiveAction();
+
+	if (OwnerChar.IsValid())
+	{
+		if (UCharacterMovementComponent* MoveComp = OwnerChar->GetCharacterMovement())
+		{
+			MoveComp->StopMovementImmediately();
+		}
+	}
+
+	const bool bWasArmoredStunned = bIsArmoredStunned;
+	bIsArmoredStunned = true;
+
+	// Resets cleanly if additional minions latch while already stunned
+	World->GetTimerManager().SetTimer(
+		ArmoredStunTimerHandle,
+		this,
+		&UBoarRushComponent::EndArmoredStun,
+		Duration,
+		false);
+
+	if (!bWasArmoredStunned)
+	{
+		OnArmoredStunChanged.Broadcast(true);
+	}
+}
+
+void UBoarRushComponent::EndArmoredStun()
+{
+	if (!bIsArmoredStunned)
+	{
+		return;
+	}
+
+	bIsArmoredStunned = false;
+
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(ArmoredStunTimerHandle);
+	}
+
+	OnArmoredStunChanged.Broadcast(false);
 }

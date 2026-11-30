@@ -16,6 +16,8 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnBoarStunVulnerabilityChangedSigna
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnBoarRushHitSignature, AActor*, HitActor, float, DamageDealt);
 
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnBoarArmoredStunChangedSignature, bool, bIsArmoredStunned);
+
 UCLASS(ClassGroup = (Combat), meta = (BlueprintSpawnableComponent))
 class WS_TOKOBOTDOFUS_API UBoarRushComponent : public UActorComponent
 {
@@ -37,7 +39,19 @@ public:
 	void CancelActiveAction();
 	void EnterStunnedVulnerable(float DurationOverride = -1.f);
 	void EndStunnedVulnerable();
+	
+	void EnterArmoredStun(float Duration);
+	void EndArmoredStun();
 
+	UFUNCTION(BlueprintPure, Category = "Boar|Rush")
+	bool IsArmoredStunned() const { return bIsArmoredStunned; }
+
+	UFUNCTION(BlueprintPure, Category = "Boar|Rush")
+	bool IsStunned() const { return bIsStunnedVulnerable || bIsArmoredStunned; }
+	
+	UPROPERTY(BlueprintAssignable, Category = "Boar|Events")
+	FOnBoarArmoredStunChangedSignature OnArmoredStunChanged;
+	
 	// --- Clash Arbitration (Idempotent: safe whether Boar sweep or Player ReceiveCombatHit runs first) ---
 	bool CanClashWithActor(AActor* Candidate) const;
 	bool TryResolveRushClash(AActor* Candidate);
@@ -88,6 +102,9 @@ private:
 	void ApplyRushHitToTarget(AActor* TargetActor, const FHitResult& Hit);
 	void StopRushInternal(bool bBroadcastFinished);
 	UObject* ResolveRushClashObject(AActor* Candidate) const;
+	
+	bool bIsArmoredStunned = false;
+	FTimerHandle ArmoredStunTimerHandle;
 
 	UFUNCTION()
 	void HandleCapsuleHit(
