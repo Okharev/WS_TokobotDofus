@@ -8,6 +8,10 @@
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/SpringArmComponent.h"
+#include "CombatLockOnSubsystem.h"
+#include "CollisionQueryParams.h"
+#include "DrawDebugHelpers.h"
+#include "Engine/World.h"
 
 UCameraDirectorComponent::UCameraDirectorComponent()
 {
@@ -158,16 +162,15 @@ void UCameraDirectorComponent::EndVoidFallCameraAndSnapToPlayer(const FRotator& 
 	bVoidWatchActive = false;
 	NotifyMoveInputReleased();
 
-	// Snap free-3P control rotation & immediately restore SpringArm base framing
 	PC->SetControlRotation(DesiredRespawnControlRot);
 
 	if (EnsureSpringArmCached(Pawn))
 	{
 		CachedSpringArm->TargetArmLength = BaseTargetArmLength;
 		CachedSpringArm->SocketOffset = BaseSocketOffset;
+		CachedSpringArm->TargetOffset = BaseTargetOffset;
 		bSpringArmNeedsRestore = false;
 
-		// Flush SpringArm's internal PreviousDesiredLoc by disabling lag across the black-hold tick
 		if (!bSpringArmLagFlushing)
 		{
 			bSavedEnableCameraLag = CachedSpringArm->bEnableCameraLag;
@@ -178,7 +181,6 @@ void UCameraDirectorComponent::EndVoidFallCameraAndSnapToPlayer(const FRotator& 
 		}
 	}
 
-	// Re-resolve the active zone at the teleported respawn point with a 0-second hard cut behind black
 	ACameraZoneActor* TopZone = GetTopPriorityZone();
 	CurrentActiveZone = TopZone;
 
@@ -196,13 +198,503 @@ void UCameraDirectorComponent::EndVoidFallCameraAndSnapToPlayer(const FRotator& 
 		PC->SetViewTarget(Pawn, InstantCut);
 	}
 
-	// Critical for UE5 TSR, Lumen, and Motion Blur: prevents history smearing on fade-in
 	if (PC->PlayerCameraManager)
 	{
 		PC->PlayerCameraManager->SetGameCameraCutThisFrame();
 	}
 
 	UpdateTickState();
+}
+
+void UCameraDirectorComponent::SetCombatLockTarget(UCombatLockOnTargetComponent* NewTarget)
+{
+	const bool bWasLocked = ActiveLockTarget.IsValid();
+	ActiveLockTarget = NewTarget;
+	CachedSecondaryTargets.Reset();
+	SecondaryScanTimeRemaining = 0.0f;
+
+	if (IsValid(NewTarget))
+	{
+		InitializeDuelSide(NewTarget);
+		bCenterSnapActive = false;
+		bSpringArmNeedsRestore = false;
+		bIsBasisLatched = false;
+		bNeedsSmoothCatchup = false;
+	}
+	else if (bWasLocked)
+	{
+		bSpringArmNeedsRestore = true;
+
+		const bool bWasMoving = bHasValidBasis && (GFrameCounter - LastMoveInputFrame) <= 2;
+		if (bWasMoving)
+		{
+			bIsBasisLatched = false;
+			bNeedsSmoothCatchup = true;
+		}
+	}
+
+	UpdateTickState();
+}
+
+bool UCameraDirectorComponent::EnsureSpringArmCached(APawn* Pawn)
+{
+	if (!IsValid(Pawn))
+	{
+		return false;
+	}
+
+	if (CachedSpringArmPawn.Get() != Pawn || !CachedSpringArm.IsValid())
+	{
+		CachedSpringArmPawn = Pawn;
+		CachedSpringArm = Pawn->FindComponentByClass<USpringArmComponent>();
+		if (CachedSpringArm.IsValid())
+		{
+			BaseTargetArmLength = CachedSpringArm->TargetArmLength;
+			BaseSocketOffset = CachedSpringArm->SocketOffset;
+			BaseTargetOffset = CachedSpringArm->TargetOffset;
+			bHasCachedSpringArmBase = true;
+		}
+		else
+		{
+			bHasCachedSpringArmBase = false;
+		}
+	}
+
+	return CachedSpringArm.IsValid() && bHasCachedSpringArmBase;
+}
+
+void UCameraDirectorComponent::InitializeDuelSide(const UCombatLockOnTargetComponent* NewTarget)
+{
+	const APlayerController* PC = Cast<APlayerController>(GetOwner());
+	const APawn* Pawn = PC ? PC->GetPawn() : nullptr;
+	if (!PC || !Pawn || !IsValid(NewTarget))
+	{
+		return;
+	}
+
+	const FVector PlayerToTarget2D = (NewTarget->GetLockWorldLocation() - Pawn->GetActorLocation()).GetSafeNormal2D();
+	if (PlayerToTarget2D.IsNearlyZero())
+	{
+		return;
+	}
+
+	const float PrimaryYaw = PlayerToTarget2D.Rotation().Yaw;
+	const float CurrentCamYaw = PC->PlayerCameraManager
+		                            ? PC->PlayerCameraManager->GetCameraRotation().Yaw
+		                            : PC->GetControlRotation().Yaw;
+
+	// Choose whichever 3/4 side the camera is already leaning toward (small deadzone keeps current preference)
+	const float DeltaYaw = FMath::FindDeltaAngleDegrees(PrimaryYaw, CurrentCamYaw);
+	if (FMath::Abs(DeltaYaw) >= 10.0f)
+	{
+		DuelSideSign = (DeltaYaw >= 0.0f) ? 1.0f : -1.0f;
+	}
+}
+
+void UCameraDirectorComponent::RefreshNearbyFramingTargets(
+	const APawn* Pawn,
+	const UCombatLockOnTargetComponent* PrimaryTarget)
+{
+	CachedSecondaryTargets.Reset();
+
+	if (MaxSecondaryFramingTargets <= 0 || MultiTargetSearchRadius <= KINDA_SMALL_NUMBER || !Pawn || !PrimaryTarget)
+	{
+		return;
+	}
+
+	UWorld* World = GetWorld();
+	UCombatLockOnSubsystem* Sub = World ? World->GetSubsystem<UCombatLockOnSubsystem>() : nullptr;
+	if (!Sub)
+	{
+		return;
+	}
+
+	const FVector PlayerLoc = Pawn->GetActorLocation();
+	const float SearchRadiusSq = FMath::Square(MultiTargetSearchRadius);
+
+	struct FNearbyCandidate
+	{
+		UCombatLockOnTargetComponent* Target = nullptr;
+		float DistSq = 0.0f;
+	};
+	TArray<FNearbyCandidate, TInlineAllocator<16>> Candidates;
+
+	for (const TWeakObjectPtr<UCombatLockOnTargetComponent>& WeakTarget : Sub->GetRegisteredTargets())
+	{
+		UCombatLockOnTargetComponent* Candidate = WeakTarget.Get();
+		if (!IsValid(Candidate) || Candidate == PrimaryTarget || !Candidate->CanBeLockedOn())
+		{
+			continue;
+		}
+
+		const float DistSq = FVector::DistSquared(PlayerLoc, Candidate->GetLockWorldLocation());
+		if (DistSq <= SearchRadiusSq)
+		{
+			Candidates.Add({Candidate, DistSq});
+		}
+	}
+
+	if (Candidates.Num() == 0)
+	{
+		return;
+	}
+
+	Candidates.Sort([](const FNearbyCandidate& A, const FNearbyCandidate& B)
+	{
+		return A.DistSq < B.DistSq;
+	});
+
+	const int32 KeepCount = FMath::Min(Candidates.Num(), MaxSecondaryFramingTargets);
+	CachedSecondaryTargets.Reserve(KeepCount);
+	for (int32 Idx = 0; Idx < KeepCount; ++Idx)
+	{
+		CachedSecondaryTargets.Add(Candidates[Idx].Target);
+	}
+}
+
+void UCameraDirectorComponent::UpdateFreeCameraLockOn(float DeltaTime, APlayerController* PC, APawn* Pawn)
+{
+	const UCombatLockOnTargetComponent* TargetComp = ActiveLockTarget.Get();
+	if (!IsValid(TargetComp))
+	{
+		SetCombatLockTarget(nullptr);
+		return;
+	}
+
+	// 1. Periodically refresh closest secondary targets from the world subsystem (zero per-frame scan)
+	SecondaryScanTimeRemaining -= DeltaTime;
+	if (SecondaryScanTimeRemaining <= 0.0f)
+	{
+		RefreshNearbyFramingTargets(Pawn, TargetComp);
+		SecondaryScanTimeRemaining = SecondaryScanInterval;
+	}
+
+	const FVector PlayerLoc = Pawn->GetActorLocation() + FVector(0.0f, 0.0f, 65.0f);
+	const FVector PrimaryLoc = TargetComp->GetLockWorldLocation();
+	const FVector PlayerToPrimary = PrimaryLoc - PlayerLoc;
+	const float PrimaryDist = PlayerToPrimary.Size();
+	const FVector PlayerToPrimary2D = PlayerToPrimary.GetSafeNormal2D();
+
+	const FRotator CurrentControlRot = PC->GetControlRotation();
+	const float PrimaryYaw = PlayerToPrimary2D.IsNearlyZero()
+		                         ? CurrentControlRot.Yaw
+		                         : PlayerToPrimary2D.Rotation().Yaw;
+
+	// 2. Compute smooth proximity weights for active secondary targets
+	struct FActiveSecondary
+	{
+		FVector Location = FVector::ZeroVector;
+		float Weight = 0.0f;
+		float RadiusScale = 1.0f;
+	};
+	TArray<FActiveSecondary, TInlineAllocator<6>> ActiveSecondaries;
+
+	const float InnerRadius = MultiTargetSearchRadius * MultiTargetInnerRadiusRatio;
+	float MaxSecondaryWeight = 0.0f;
+
+	for (const TWeakObjectPtr<UCombatLockOnTargetComponent>& WeakSec : CachedSecondaryTargets)
+	{
+		const UCombatLockOnTargetComponent* SecComp = WeakSec.Get();
+		if (!IsValid(SecComp) || !SecComp->CanBeLockedOn())
+		{
+			continue;
+		}
+
+		const FVector SecLoc = SecComp->GetLockWorldLocation();
+		const float SecDist = FVector::Dist(PlayerLoc, SecLoc);
+		if (SecDist >= MultiTargetSearchRadius)
+		{
+			continue;
+		}
+
+		const float Weight = 1.0f - FMath::SmoothStep(InnerRadius, MultiTargetSearchRadius, SecDist);
+		if (Weight > KINDA_SMALL_NUMBER)
+		{
+			ActiveSecondaries.Add({SecLoc, Weight, SecComp->GetFramingRadiusScale()});
+			MaxSecondaryWeight = FMath::Max(MaxSecondaryWeight, Weight);
+		}
+	}
+
+	const float MultiTargetBlend = FMath::Clamp(MaxSecondaryWeight, 0.0f, 1.0f);
+
+	// 3. Solve Yaw: Single-Target 3/4 Duel Angle blended smoothly into Multi-Target Cluster Angle
+	const float DuelDistAlpha = FMath::Clamp(
+		(PrimaryDist - DuelAngleNearDistance) / FMath::Max(DuelAngleFarDistance - DuelAngleNearDistance, 1.0f),
+		0.0f,
+		1.0f);
+	const float SingleDuelMag = FMath::Lerp(SingleTargetNearYawAngle, SingleTargetFarYawAngle, DuelDistAlpha);
+	const float SingleYawOffset = SingleDuelMag * DuelSideSign;
+
+	float MultiYawOffset = SingleYawOffset;
+	if (ActiveSecondaries.Num() > 0)
+	{
+		const float CurrentYawOffset = FMath::FindDeltaAngleDegrees(PrimaryYaw, CurrentControlRot.Yaw);
+		const float StableRearSign = (FMath::Abs(CurrentYawOffset) >= 5.0f)
+			                             ? (CurrentYawOffset >= 0.0f ? 1.0f : -1.0f)
+			                             : DuelSideSign;
+
+		float WeightedBiasSum = 0.0f;
+		float TotalBiasWeight = 0.0f;
+		float MinRelAngle = 0.0f;
+		float MaxRelAngle = 0.0f;
+
+		for (const FActiveSecondary& Sec : ActiveSecondaries)
+		{
+			const FVector ToSec2D = (Sec.Location - PlayerLoc).GetSafeNormal2D();
+			if (ToSec2D.IsNearlyZero())
+			{
+				continue;
+			}
+
+			float RelAngle = FMath::FindDeltaAngleDegrees(PrimaryYaw, ToSec2D.Rotation().Yaw);
+			MinRelAngle = FMath::Min(MinRelAngle, RelAngle);
+			MaxRelAngle = FMath::Max(MaxRelAngle, RelAngle);
+
+			// Stabilize enemies crossing directly behind the player (+/-180 deg) so camera doesn't snap sides
+			if (FMath::Abs(RelAngle) > 155.0f)
+			{
+				RelAngle = StableRearSign * FMath::Abs(RelAngle);
+			}
+
+			const float TargetBias = FMath::Clamp(RelAngle * 0.55f, -MaxMultiTargetYawAngle, MaxMultiTargetYawAngle);
+			WeightedBiasSum += TargetBias * Sec.Weight;
+			TotalBiasWeight += Sec.Weight;
+		}
+
+		if (TotalBiasWeight > KINDA_SMALL_NUMBER)
+		{
+			MultiYawOffset = WeightedBiasSum / TotalBiasWeight;
+
+			// If enemies are tightly stacked in front, retain a gentle 3/4 duel angle so player doesn't block them
+			const float AngularSpread = MaxRelAngle - MinRelAngle;
+			const float NarrowClusterAlpha = 1.0f - FMath::Clamp(AngularSpread / 35.0f, 0.0f, 1.0f);
+			const float MinClusterOffset = SingleYawOffset * NarrowClusterAlpha;
+			if (FMath::Abs(MultiYawOffset) < FMath::Abs(MinClusterOffset))
+			{
+				MultiYawOffset = MinClusterOffset;
+			}
+		}
+	}
+
+	const float FinalYawOffset = FMath::Lerp(SingleYawOffset, MultiYawOffset, MultiTargetBlend);
+	const float DesiredYaw = FRotator::NormalizeAxis(PrimaryYaw + FinalYawOffset);
+
+	// 4. Solve Focus Point & World-Space Boom Pivot (TargetOffset)
+	const FVector ClampedPrimaryLoc = PlayerLoc + PlayerToPrimary.GetClampedToMaxSize(MaxPrimaryFramingDistance);
+	const FVector SingleFocus = FMath::Lerp(PlayerLoc, ClampedPrimaryLoc, LockCameraFocusWeight);
+
+	FVector MultiFocus = SingleFocus;
+	if (ActiveSecondaries.Num() > 0)
+	{
+		FVector PosSum = (PlayerLoc * MultiPlayerFocusWeight) + (ClampedPrimaryLoc * MultiPrimaryFocusWeight);
+		float WeightSum = MultiPlayerFocusWeight + MultiPrimaryFocusWeight;
+
+		for (const FActiveSecondary& Sec : ActiveSecondaries)
+		{
+			const float W = Sec.Weight * MultiSecondaryFocusWeight;
+			PosSum += Sec.Location * W;
+			WeightSum += W;
+		}
+		MultiFocus = PosSum / FMath::Max(WeightSum, KINDA_SMALL_NUMBER);
+	}
+
+	const FVector FocusPoint = FMath::Lerp(SingleFocus, MultiFocus, MultiTargetBlend);
+	FVector DesiredTargetOffset = FocusPoint - PlayerLoc;
+	{
+		const FVector2D OffsetXY = FVector2D(DesiredTargetOffset.X, DesiredTargetOffset.Y)
+			.GetClampedToMaxSize(MaxFramingTargetOffset);
+		DesiredTargetOffset = FVector(
+			OffsetXY.X,
+			OffsetXY.Y,
+			FMath::Clamp(DesiredTargetOffset.Z, -MaxFramingTargetOffsetZ, MaxFramingTargetOffsetZ));
+	}
+
+	// Prevent shifting the SpringArm pivot into walls/pillars
+	const bool bHasSpringArm = EnsureSpringArmCached(Pawn);
+	if (DesiredTargetOffset.SizeSquared() > 4.0f)
+	{
+		if (UWorld* World = GetWorld())
+		{
+			FHitResult PivotHit;
+			FCollisionQueryParams PivotParams(SCENE_QUERY_STAT(LockOnPivotSafety), false, Pawn);
+			PivotParams.AddIgnoredActor(Pawn);
+			if (AActor* TargetOwner = TargetComp->GetOwner())
+			{
+				PivotParams.AddIgnoredActor(TargetOwner);
+			}
+
+			const ECollisionChannel ProbeChan = bHasSpringArm
+				                                    ? CachedSpringArm->ProbeChannel.GetValue()
+				                                    : ECC_Camera;
+			if (World->LineTraceSingleByChannel(PivotHit, PlayerLoc, PlayerLoc + DesiredTargetOffset, ProbeChan,
+			                                    PivotParams))
+			{
+				const float SafeDist = FMath::Max(0.0f, PivotHit.Distance - 25.0f);
+				DesiredTargetOffset = DesiredTargetOffset.GetSafeNormal() * SafeDist;
+			}
+		}
+	}
+
+	// 5. Solve Pitch (slightly more top-down in close duels and multi-target brawls)
+	const FVector CamLoc = PC->PlayerCameraManager
+		                       ? PC->PlayerCameraManager->GetCameraLocation()
+		                       : PlayerLoc;
+	const FVector CamToFocus = (FocusPoint - CamLoc).GetSafeNormal();
+	float DesiredPitch = CamToFocus.IsNearlyZero() ? LockPitchMax : CamToFocus.Rotation().Pitch;
+
+	const float CloseAlpha = 1.0f - FMath::Clamp(PrimaryDist / 700.0f, 0.0f, 1.0f);
+	DesiredPitch -= (CloseAlpha * 6.0f);
+	DesiredPitch -= (MultiTargetBlend * MultiTargetExtraPitchDown);
+	DesiredPitch = FMath::Clamp(DesiredPitch, LockPitchMin, LockPitchMax);
+
+	const FRotator DesiredControlRot(DesiredPitch, DesiredYaw, 0.0f);
+	const FRotator NewControlRot = FMath::RInterpTo(
+		CurrentControlRot,
+		DesiredControlRot,
+		DeltaTime,
+		LockCameraRotInterpSpeed);
+	PC->SetControlRotation(NewControlRot);
+
+	// 6. Solve FOV-Driven Bounded Arm Length, TargetOffset & SocketOffset
+	if (bHasSpringArm)
+	{
+		const float RadiusScale = TargetComp->GetFramingRadiusScale();
+		const float MinLockArm = BaseTargetArmLength + (LockExtraArmLength * RadiusScale);
+		const float MaxLockArm = FMath::Min(
+			BaseTargetArmLength + (MaxLockExtraArmLength * FMath::Max(1.0f, RadiusScale)),
+			AbsoluteMaxLockArmLength);
+
+		const float HFOV = PC->PlayerCameraManager ? PC->PlayerCameraManager->GetFOVAngle() : 90.0f;
+		float AspectRatio = 16.0f / 9.0f;
+		int32 ViewX = 0, ViewY = 0;
+		PC->GetViewportSize(ViewX, ViewY);
+		if (ViewX > 0 && ViewY > 0)
+		{
+			AspectRatio = static_cast<float>(ViewX) / static_cast<float>(ViewY);
+		}
+
+		const float TanHalfH = FMath::Max(
+			FMath::Tan(FMath::DegreesToRadians(HFOV * 0.5f)) * FramingScreenMargin, 0.1f);
+		const float TanHalfV = FMath::Max(TanHalfH / AspectRatio, 0.1f);
+
+		const FRotationMatrix DesiredCamMat(DesiredControlRot);
+		const FVector CamForward = DesiredCamMat.GetUnitAxis(EAxis::X);
+		const FVector CamRight = DesiredCamMat.GetUnitAxis(EAxis::Y);
+		const FVector CamUp = DesiredCamMat.GetUnitAxis(EAxis::Z);
+		const FVector PivotWorld = PlayerLoc + DesiredTargetOffset;
+
+		auto ComputeRequiredArm = [&](const FVector& SubjectLoc, float SubjectRadius) -> float
+		{
+			const FVector Delta = SubjectLoc - PivotWorld;
+			const float LocalZ = FVector::DotProduct(Delta, CamForward);
+			const float LocalX = FMath::Abs(FVector::DotProduct(Delta, CamRight)) + SubjectRadius;
+			const float LocalY = FMath::Abs(FVector::DotProduct(Delta, CamUp)) + SubjectRadius;
+
+			const float ArmH = (LocalX / TanHalfH) - LocalZ;
+			const float ArmV = (LocalY / TanHalfV) - LocalZ;
+			const float ArmClearance = MinCameraToSubjectDistance - LocalZ;
+			return FMath::Max3(ArmH, ArmV, ArmClearance);
+		};
+
+		float RequiredArm = MinLockArm;
+		RequiredArm = FMath::Max(RequiredArm, ComputeRequiredArm(PlayerLoc, PlayerFramingRadius));
+		RequiredArm = FMath::Max(RequiredArm, ComputeRequiredArm(ClampedPrimaryLoc, EnemyFramingRadius * RadiusScale));
+
+		for (const FActiveSecondary& Sec : ActiveSecondaries)
+		{
+			const float SecArm = ComputeRequiredArm(Sec.Location, EnemyFramingRadius * Sec.RadiusScale);
+			RequiredArm = FMath::Max(RequiredArm, FMath::Lerp(MinLockArm, SecArm, Sec.Weight));
+		}
+
+		const float DesiredArmLength = FMath::Clamp(RequiredArm, MinLockArm, MaxLockArm);
+
+		// Final guard: keep boom pivot within 42% of arm length so the player can never fall behind the camera
+		const float MaxSafePivotOffset = DesiredArmLength * 0.42f;
+		if (DesiredTargetOffset.SizeSquared() > FMath::Square(MaxSafePivotOffset))
+		{
+			DesiredTargetOffset = DesiredTargetOffset.GetSafeNormal() * MaxSafePivotOffset;
+		}
+
+		// Mirror lateral shoulder offset with DuelSideSign and soften it during centered multi-target framing
+		FVector EffectiveAdditionalSocket = LockAdditionalSocketOffset;
+		EffectiveAdditionalSocket.Y *= (-DuelSideSign) * (1.0f - (MultiTargetBlend * 0.7f));
+		const FVector DesiredSocketOffset = BaseSocketOffset + EffectiveAdditionalSocket;
+		const FVector FinalTargetOffset = BaseTargetOffset + DesiredTargetOffset;
+
+		CachedSpringArm->TargetArmLength = FMath::FInterpTo(
+			CachedSpringArm->TargetArmLength,
+			DesiredArmLength,
+			DeltaTime,
+			LockSpringArmInterpSpeed);
+
+		CachedSpringArm->TargetOffset = FMath::VInterpTo(
+			CachedSpringArm->TargetOffset,
+			FinalTargetOffset,
+			DeltaTime,
+			LockSpringArmInterpSpeed);
+
+		CachedSpringArm->SocketOffset = FMath::VInterpTo(
+			CachedSpringArm->SocketOffset,
+			DesiredSocketOffset,
+			DeltaTime,
+			LockSpringArmInterpSpeed);
+
+		if (bDebugDrawLockFraming)
+		{
+			if (UWorld* World = GetWorld())
+			{
+				DrawDebugSphere(World, PlayerLoc + DesiredTargetOffset, 18.0f, 10, FColor::Cyan, false, -1.0f, 0, 2.0f);
+				DrawDebugCircle(World, Pawn->GetActorLocation(), MultiTargetSearchRadius, 32, FColor::Yellow, false,
+				                -1.0f, 0, 1.5f, FVector(1, 0, 0), FVector(0, 1, 0), false);
+				for (const FActiveSecondary& Sec : ActiveSecondaries)
+				{
+					DrawDebugLine(World, PlayerLoc + DesiredTargetOffset, Sec.Location, FColor::Green, false, -1.0f, 0,
+					              1.5f);
+				}
+			}
+		}
+	}
+}
+
+void UCameraDirectorComponent::RestoreSpringArmToBase(float DeltaTime, APawn* Pawn)
+{
+	if (!EnsureSpringArmCached(Pawn))
+	{
+		bSpringArmNeedsRestore = false;
+		UpdateTickState();
+		return;
+	}
+
+	CachedSpringArm->TargetArmLength = FMath::FInterpTo(
+		CachedSpringArm->TargetArmLength,
+		BaseTargetArmLength,
+		DeltaTime,
+		LockSpringArmInterpSpeed);
+
+	CachedSpringArm->SocketOffset = FMath::VInterpTo(
+		CachedSpringArm->SocketOffset,
+		BaseSocketOffset,
+		DeltaTime,
+		LockSpringArmInterpSpeed);
+
+	CachedSpringArm->TargetOffset = FMath::VInterpTo(
+		CachedSpringArm->TargetOffset,
+		BaseTargetOffset,
+		DeltaTime,
+		LockSpringArmInterpSpeed);
+
+	const bool bArmDone = FMath::IsNearlyEqual(CachedSpringArm->TargetArmLength, BaseTargetArmLength, 1.0f);
+	const bool bOffsetDone = CachedSpringArm->SocketOffset.Equals(BaseSocketOffset, 1.0f);
+	const bool bTargetOffsetDone = CachedSpringArm->TargetOffset.Equals(BaseTargetOffset, 1.0f);
+
+	if (bArmDone && bOffsetDone && bTargetOffsetDone)
+	{
+		CachedSpringArm->TargetArmLength = BaseTargetArmLength;
+		CachedSpringArm->SocketOffset = BaseSocketOffset;
+		CachedSpringArm->TargetOffset = BaseTargetOffset;
+		bSpringArmNeedsRestore = false;
+		UpdateTickState();
+	}
 }
 
 void UCameraDirectorComponent::RestoreSpringArmLagAfterTeleport()
@@ -293,33 +785,6 @@ void UCameraDirectorComponent::EvaluateStack(const ACameraZoneActor* ExitingZone
 	UpdateTickState();
 }
 
-void UCameraDirectorComponent::SetCombatLockTarget(UCombatLockOnTargetComponent* NewTarget)
-{
-	const bool bWasLocked = ActiveLockTarget.IsValid();
-	ActiveLockTarget = NewTarget;
-
-	if (IsValid(NewTarget))
-	{
-		bCenterSnapActive = false;
-		bSpringArmNeedsRestore = false;
-		bIsBasisLatched = false;
-		bNeedsSmoothCatchup = false;
-	}
-	else if (bWasLocked)
-	{
-		bSpringArmNeedsRestore = true;
-
-		// If the player unlocks mid-strafe while holding the stick, blend smoothly back to live camera basis
-		const bool bWasMoving = bHasValidBasis && (GFrameCounter - LastMoveInputFrame) <= 2;
-		if (bWasMoving)
-		{
-			bIsBasisLatched = false;
-			bNeedsSmoothCatchup = true;
-		}
-	}
-
-	UpdateTickState();
-}
 
 void UCameraDirectorComponent::RequestCameraCenterSnap()
 {
@@ -341,31 +806,6 @@ void UCameraDirectorComponent::NotifyManualLookInput()
 	}
 }
 
-bool UCameraDirectorComponent::EnsureSpringArmCached(APawn* Pawn)
-{
-	if (!IsValid(Pawn))
-	{
-		return false;
-	}
-
-	if (CachedSpringArmPawn.Get() != Pawn || !CachedSpringArm.IsValid())
-	{
-		CachedSpringArmPawn = Pawn;
-		CachedSpringArm = Pawn->FindComponentByClass<USpringArmComponent>();
-		if (CachedSpringArm.IsValid())
-		{
-			BaseTargetArmLength = CachedSpringArm->TargetArmLength;
-			BaseSocketOffset = CachedSpringArm->SocketOffset;
-			bHasCachedSpringArmBase = true;
-		}
-		else
-		{
-			bHasCachedSpringArmBase = false;
-		}
-	}
-
-	return CachedSpringArm.IsValid() && bHasCachedSpringArmBase;
-}
 
 void UCameraDirectorComponent::UpdateTickState()
 {
@@ -415,66 +855,6 @@ void UCameraDirectorComponent::TickComponent(
 	}
 }
 
-void UCameraDirectorComponent::UpdateFreeCameraLockOn(float DeltaTime, APlayerController* PC, APawn* Pawn)
-{
-	const UCombatLockOnTargetComponent* TargetComp = ActiveLockTarget.Get();
-	if (!IsValid(TargetComp))
-	{
-		SetCombatLockTarget(nullptr);
-		return;
-	}
-
-	const FVector PlayerLoc = Pawn->GetActorLocation() + FVector(0.0f, 0.0f, 65.0f);
-	const FVector TargetLoc = TargetComp->GetLockWorldLocation();
-	const FVector FocusPoint = FMath::Lerp(PlayerLoc, TargetLoc, LockCameraFocusWeight);
-
-	const FVector CamLoc = PC->PlayerCameraManager
-		                       ? PC->PlayerCameraManager->GetCameraLocation()
-		                       : PlayerLoc;
-
-	// Compute yaw from Player->Target so close-range dueling stays rock-solid, pitch from Cam->FocusPoint
-	const FVector PlayerToTarget2D = (TargetLoc - PlayerLoc).GetSafeNormal2D();
-	const FRotator CurrentControlRot = PC->GetControlRotation();
-	const float DesiredYaw = PlayerToTarget2D.IsNearlyZero()
-		                         ? CurrentControlRot.Yaw
-		                         : PlayerToTarget2D.Rotation().Yaw;
-
-	const FVector CamToFocus = (FocusPoint - CamLoc).GetSafeNormal();
-	float DesiredPitch = CamToFocus.IsNearlyZero() ? LockPitchMax : CamToFocus.Rotation().Pitch;
-
-	// Closer enemies pitch slightly higher overhead to keep both actors readable
-	const float Dist = FVector::Dist(PlayerLoc, TargetLoc);
-	const float CloseAlpha = 1.0f - FMath::Clamp(Dist / 700.0f, 0.0f, 1.0f);
-	DesiredPitch = FMath::Clamp(DesiredPitch - (CloseAlpha * 6.0f), LockPitchMin, LockPitchMax);
-
-	const FRotator DesiredControlRot(DesiredPitch, DesiredYaw, 0.0f);
-	const FRotator NewControlRot = FMath::RInterpTo(
-		CurrentControlRot,
-		DesiredControlRot,
-		DeltaTime,
-		LockCameraRotInterpSpeed);
-	PC->SetControlRotation(NewControlRot);
-
-	// Smoothly apply shoulder offset & boss-scaled arm pull-back on BP_ThirdPersonCharacter's SpringArm
-	if (EnsureSpringArmCached(Pawn))
-	{
-		const float RadiusScale = TargetComp->GetFramingRadiusScale();
-		const float DesiredArmLength = BaseTargetArmLength + (LockExtraArmLength * RadiusScale);
-		const FVector DesiredSocketOffset = BaseSocketOffset + LockAdditionalSocketOffset;
-
-		CachedSpringArm->TargetArmLength = FMath::FInterpTo(
-			CachedSpringArm->TargetArmLength,
-			DesiredArmLength,
-			DeltaTime,
-			LockSpringArmInterpSpeed);
-
-		CachedSpringArm->SocketOffset = FMath::VInterpTo(
-			CachedSpringArm->SocketOffset,
-			DesiredSocketOffset,
-			DeltaTime,
-			LockSpringArmInterpSpeed);
-	}
-}
 
 void UCameraDirectorComponent::UpdateCameraCenterSnap(float DeltaTime, APlayerController* PC, APawn* Pawn)
 {
@@ -492,38 +872,6 @@ void UCameraDirectorComponent::UpdateCameraCenterSnap(float DeltaTime, APlayerCo
 	}
 }
 
-void UCameraDirectorComponent::RestoreSpringArmToBase(float DeltaTime, APawn* Pawn)
-{
-	if (!EnsureSpringArmCached(Pawn))
-	{
-		bSpringArmNeedsRestore = false;
-		UpdateTickState();
-		return;
-	}
-
-	CachedSpringArm->TargetArmLength = FMath::FInterpTo(
-		CachedSpringArm->TargetArmLength,
-		BaseTargetArmLength,
-		DeltaTime,
-		LockSpringArmInterpSpeed);
-
-	CachedSpringArm->SocketOffset = FMath::VInterpTo(
-		CachedSpringArm->SocketOffset,
-		BaseSocketOffset,
-		DeltaTime,
-		LockSpringArmInterpSpeed);
-
-	const bool bArmDone = FMath::IsNearlyEqual(CachedSpringArm->TargetArmLength, BaseTargetArmLength, 1.0f);
-	const bool bOffsetDone = CachedSpringArm->SocketOffset.Equals(BaseSocketOffset, 1.0f);
-
-	if (bArmDone && bOffsetDone)
-	{
-		CachedSpringArm->TargetArmLength = BaseTargetArmLength;
-		CachedSpringArm->SocketOffset = BaseSocketOffset;
-		bSpringArmNeedsRestore = false;
-		UpdateTickState();
-	}
-}
 
 void UCameraDirectorComponent::NotifyMoveInputReleased()
 {
