@@ -56,8 +56,9 @@ public:
 	// --- Local Interactable Stranded Anchor API ---
 	virtual bool HasInteractableWaitAnchor() const = 0;
 	virtual FVector GetInteractableWaitAnchor() const = 0;
+	virtual void SetInteractableWaitAnchor(const FVector& AnchorLocation) {}
 	virtual void ClearInteractableWaitAnchor() = 0;
-
+	
 	// --- Foolproof Follow, Corridor, Anti-Stuck & Throw Grace API ---
 	/** Scales Detour Crowd separation down on thin bridges/corridors so minions don't shove each other off edges. */
 	virtual void SetTightCorridorMode(bool bTight)

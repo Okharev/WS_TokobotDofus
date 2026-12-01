@@ -315,6 +315,8 @@ public:
 	virtual bool RequiresComponentTick() const override { return false; }
 
 	bool IsLateralEvadeSuppressed() const { return bSuppressingLateralEvade; }
+	
+	FVector GetLastGroundedPlayerNavLoc() const { return LastGroundedPlayerNavLoc; }
 
 	void ForceImmediateEvaluation();
 
@@ -541,6 +543,13 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "PikminSquad|Events")
 	FOnSquadStanceChangedSignature OnSquadStanceChanged;
 
+	/** Resolves the safest walkable NavMesh landing point below/near a high or recessed interactable. */
+	UFUNCTION(BlueprintPure, Category = "PikminSquad|Throw")
+	bool ResolveSafeDetachNavLocation(
+		const FVector& OriginWorldLocation,
+		const FVector& OutwardHintDir,
+		FVector& OutSafeNavLocation) const;
+	
 	UPROPERTY(BlueprintAssignable, Category = "PikminSquad|Events")
 	FOnWhipDamageHitSignature OnWhipDamageHit;
 
@@ -802,6 +811,8 @@ private:
 		TArray<TObjectPtr<AActor>>& OutReachableMinions,
 		TArray<TScriptInterface<IMinionAgentInterface>>& OutReachableInterfaces) const;
 
+	FVector ComputeDetachLaunchVelocity(const FVector& StartLoc, const FVector& TargetNavLoc) const;
+	
 	void SortStanceMinionsForWhipArms();
 	void UpdateHandAnchorTransforms(float ExtraOrbitYaw);
 	FVector CalculateWhipLinkWorldTarget(int32 StanceMinionIndex) const;

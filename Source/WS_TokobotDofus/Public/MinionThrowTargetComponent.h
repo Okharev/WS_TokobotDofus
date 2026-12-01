@@ -41,6 +41,15 @@ public:
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 	// --- Designer Events ---
+	
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ThrowTarget|Detach")
+	bool bUseCustomDetachLanding = false;
+	
+	/** Local-space landing point on the floor below/in front of the lever (draggable widget in viewport). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ThrowTarget|Detach",
+		meta = (EditCondition = "bUseCustomDetachLanding", MakeEditWidget = true))
+	FVector CustomDetachLandingLocalOffset = FVector(120.0f, 0.0f, -350.0f);
+	
 	/** Bind world-space widget / highlight material changes here. */
 	UPROPERTY(BlueprintAssignable, Category = "MinionThrow|Events")
 	FOnThrowTargetFocusChangedSignature OnFocusChanged;
@@ -118,6 +127,16 @@ public:
 
 	void NotifyFocusState(bool bIsLocked, bool bInCandidateCone);
 
+	bool GetCustomDetachLandingWorld(FVector& OutWorldLocation) const
+	{
+		if (!bUseCustomDetachLanding)
+		{
+			return false;
+		}
+		OutWorldLocation = GetComponentTransform().TransformPosition(CustomDetachLandingLocalOffset);
+		return true;
+	}
+	
 protected:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "MinionThrow|Behavior")
 	EMinionThrowImpactBehavior ImpactBehavior = EMinionThrowImpactBehavior::LatchUntilRecalled;
