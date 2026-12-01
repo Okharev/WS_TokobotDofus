@@ -2416,6 +2416,110 @@ int32 UMinionSquadComponent::GatherReachableMinionsForStance(
 	return OutReachableMinions.Num();
 }
 
+bool UMinionSquadComponent::ResolveSafeDetachNavLocation(
+	const FVector& OriginWorldLocation,
+	const FVector& OutwardHintDir,
+	FVector& OutSafeNavLocation) const
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return false;
+	}
+
+	UNavigationSystemV1* NavSys = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
+	ANavigationData* NavData = NavSys ? NavSys->GetDefaultNavDataInstance() : nullptr;
+	if (!NavSys || !NavData)
+	{
+		return false;
+	}
+
+	// 1. Step outward slightly from recessed arch geometry before tracing down
+	const FVector HorizontalOutward = OutwardHintDir.GetSafeNormal2D();
+	const FVector TraceStart = OriginWorldLocation + (HorizontalOutward * 55.0f);
+	const FVector TraceEnd = TraceStart - FVector(0.0f, 0.0f, 1600.0f);
+
+	FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(MinionDetachFloorTrace), false, GetOwner());
+	for (AActor* Minion : ActiveMinions)
+	{
+		if (IsValid(Minion))
+		{
+			TraceParams.AddIgnoredActor(Minion);
+		}
+	}
+
+	FHitResult FloorHit;
+	if (World->LineTraceSingleByChannel(FloorHit, TraceStart, TraceEnd, ECC_WorldStatic, TraceParams))
+	{
+		FNavLocation ProjectedFloor;
+		// Tight Z extent prevents snapping back UP onto the arch roof
+		if (NavSys->ProjectPointToNavigation(
+			FloorHit.ImpactPoint,
+			ProjectedFloor,
+			FVector(180.0f, 180.0f, 120.0f),
+			NavData))
+		{
+			OutSafeNavLocation = ProjectedFloor.Location;
+			return true;
+		}
+	}
+
+	// 2. Fallback: high-ceiling box projection for levers overhanging slopes/trims
+	FNavLocation ProjectedWide;
+	if (NavSys->ProjectPointToNavigation(
+		TraceStart,
+		ProjectedWide,
+		FVector(400.0f, 400.0f, 1400.0f),
+		NavData))
+	{
+		OutSafeNavLocation = ProjectedWide.Location;
+		return true;
+	}
+
+	// 3. Radial ring sample around the floor hit (handles pillars/fountains centered under an arch)
+	const FVector RingCenter = FloorHit.bBlockingHit ? FloorHit.ImpactPoint : FVector(TraceStart.X, TraceStart.Y, TraceStart.Z - 400.0f);
+	constexpr int32 SampleCount = 8;
+	constexpr float RingRadius = 220.0f;
+
+	for (int32 i = 0; i < SampleCount; ++i)
+	{
+		const float AngleRad = (2.0f * PI * static_cast<float>(i)) / static_cast<float>(SampleCount);
+		const FVector Candidate = RingCenter + FVector(FMath::Cos(AngleRad) * RingRadius, FMath::Sin(AngleRad) * RingRadius, 0.0f);
+
+		FNavLocation ProjectedRing;
+		if (NavSys->ProjectPointToNavigation(Candidate, ProjectedRing, FVector(120.0f, 120.0f, 250.0f), NavData))
+		{
+			OutSafeNavLocation = ProjectedRing.Location;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+FVector UMinionSquadComponent::ComputeDetachLaunchVelocity(const FVector& StartLoc, const FVector& TargetNavLoc) const
+{
+	const UWorld* World = GetWorld();
+	const float GravityZ = World ? FMath::Abs(World->GetGravityZ()) : 980.0f;
+
+	const FVector Delta = TargetNavLoc - StartLoc;
+	const FVector Delta2D(Delta.X, Delta.Y, 0.0f);
+	const float HorizDist = Delta2D.Size();
+
+	// Short hop upward when dropping straight down; slightly longer flight time for wider horizontal offsets
+	const float FlightTime = FMath::Clamp(0.35f + (HorizDist / 900.0f), 0.35f, 0.85f);
+
+	const FVector VelXY = (HorizDist > KINDA_SMALL_NUMBER)
+							  ? (Delta2D / FlightTime)
+							  : FVector::ZeroVector;
+
+	// Solve Z(t) = Vz*t - 0.5*g*t^2 = Delta.Z  =>  Vz = (Delta.Z + 0.5*g*t^2) / t
+	const float RawVelZ = (Delta.Z + (0.5f * GravityZ * FlightTime * FlightTime)) / FlightTime;
+	const float ClampedVelZ = FMath::Clamp(RawVelZ, 140.0f, 550.0f);
+
+	return FVector(VelXY.X, VelXY.Y, ClampedVelZ);
+}
+
 bool UMinionSquadComponent::CanEnterSpecialStance(int32& OutReachableMinionCount) const
 {
 	TArray<TObjectPtr<AActor>> ReachableMinions;
@@ -2857,26 +2961,43 @@ bool UMinionSquadComponent::CanWorldLocationReachPlayer(const FVector& WorldLoca
 	}
 
 	UNavigationSystemV1* NavSys = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
+	ANavigationData* NavData = NavSys ? NavSys->GetDefaultNavDataInstance() : nullptr;
+	if (!NavSys || !NavData)
+	{
+		return false;
+	}
+
+	// Allow recall even if the player pressed the button mid-jump by falling back to LastGroundedPlayerNavLoc
 	FVector PlayerNavLoc = FVector::ZeroVector;
 	if (!IsPlayerGroundedOnNavMesh(NavSys, PlayerNavLoc))
 	{
-		return false;
+		if (FollowStanceInstance && !FollowStanceInstance->GetLastGroundedPlayerNavLoc().IsZero())
+		{
+			PlayerNavLoc = FollowStanceInstance->GetLastGroundedPlayerNavLoc();
+		}
+		else
+		{
+			return false;
+		}
 	}
 
-	ANavigationData* NavData = NavSys->GetDefaultNavDataInstance();
-	if (!NavData)
+	const FVector ToPlayerDir = (PlayerNavLoc - WorldLocation).GetSafeNormal2D();
+	FVector StartNavLoc = FVector::ZeroVector;
+	if (!ResolveSafeDetachNavLocation(WorldLocation, ToPlayerDir, StartNavLoc))
 	{
 		return false;
 	}
 
-	FNavLocation StartNav;
-	if (!NavSys->ProjectPointToNavigation(WorldLocation, StartNav, FVector(250.0f, 250.0f, 500.0f), NavData))
+	const FSharedConstNavQueryFilter QueryFilter = UNavigationQueryFilter::GetQueryFilter(*NavData, GetOwner(), nullptr);
+
+	// Fast-path straight line check before full A*
+	FVector RayHitLoc;
+	if (!NavData->Raycast(StartNavLoc, PlayerNavLoc, RayHitLoc, QueryFilter, GetOwner()))
 	{
-		return false;
+		return true;
 	}
 
-	FSharedConstNavQueryFilter QueryFilter = UNavigationQueryFilter::GetQueryFilter(*NavData, GetOwner(), nullptr);
-	FPathFindingQuery PathQuery(GetOwner(), *NavData, StartNav.Location, PlayerNavLoc, QueryFilter);
+	FPathFindingQuery PathQuery(GetOwner(), *NavData, StartNavLoc, PlayerNavLoc, QueryFilter);
 	PathQuery.SetAllowPartialPaths(false);
 
 	return NavSys->TestPathSync(PathQuery, EPathFindingMode::Regular);
@@ -2991,7 +3112,28 @@ AActor* UMinionSquadComponent::FindBestThrowableMinion(const FVector& ReferenceO
 
 int32 UMinionSquadComponent::RecallThrownMinions(bool bOnlyDetachIfReachable)
 {
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return 0;
+	}
+
 	PruneInvalidMinions();
+
+	UNavigationSystemV1* NavSys = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
+	ANavigationData* NavData = NavSys ? NavSys->GetDefaultNavDataInstance() : nullptr;
+
+	FVector PlayerNavLoc = FVector::ZeroVector;
+	bool bHasPlayerNav = IsPlayerGroundedOnNavMesh(NavSys, PlayerNavLoc);
+	if (!bHasPlayerNav && FollowStanceInstance && !FollowStanceInstance->GetLastGroundedPlayerNavLoc().IsZero())
+	{
+		PlayerNavLoc = FollowStanceInstance->GetLastGroundedPlayerNavLoc();
+		bHasPlayerNav = true;
+	}
+
+	const FSharedConstNavQueryFilter QueryFilter = (NavData)
+		                                               ? UNavigationQueryFilter::GetQueryFilter(*NavData, GetOwner(), nullptr)
+		                                               : FSharedConstNavQueryFilter();
 
 	int32 RecalledCount = 0;
 	for (int32 i = 0; i < ActiveMinions.Num(); ++i)
@@ -3010,25 +3152,64 @@ int32 UMinionSquadComponent::RecallThrownMinions(bool bOnlyDetachIfReachable)
 		}
 
 		UMinionThrowTargetComponent* ThrowTarget = MinionInterface->GetActiveThrowTarget();
-		if (bOnlyDetachIfReachable)
+		const FVector CheckOrigin = IsValid(ThrowTarget)
+			                            ? ThrowTarget->GetComponentLocation()
+			                            : MinionActor->GetActorLocation();
+
+		const FVector OutwardDir = bHasPlayerNav
+			                           ? (PlayerNavLoc - CheckOrigin).GetSafeNormal2D()
+			                           : (GetOwner() ? -GetOwner()->GetActorForwardVector() : FVector::ForwardVector);
+
+		// 1. Resolve the floor NavMesh point beneath the high arch/lever once
+		FVector SafeLandingNavLoc = FVector::ZeroVector;
+		const bool bFoundLandingNav = ResolveSafeDetachNavLocation(CheckOrigin, OutwardDir, SafeLandingNavLoc);
+
+		// 2. Test reachability from that resolved floor point (not the floating lever)
+		bool bCanReachPlayer = false;
+		if (bFoundLandingNav && bHasPlayerNav && NavSys && NavData)
 		{
-			const FVector CheckOrigin = IsValid(ThrowTarget)
-				                            ? ThrowTarget->GetComponentLocation()
-				                            : MinionActor->GetActorLocation();
-			if (!CanWorldLocationReachPlayer(CheckOrigin))
+			FVector RayHitLoc;
+			if (!NavData->Raycast(SafeLandingNavLoc, PlayerNavLoc, RayHitLoc, QueryFilter, MinionActor))
 			{
-				// No valid path back to player: stay at the interactable until player has a path or hits a checkpoint
-				continue;
+				bCanReachPlayer = true;
 			}
+			else
+			{
+				FPathFindingQuery PathQuery(MinionActor, *NavData, SafeLandingNavLoc, PlayerNavLoc, QueryFilter);
+				PathQuery.SetAllowPartialPaths(false);
+				bCanReachPlayer = NavSys->TestPathSync(PathQuery, EPathFindingMode::Regular);
+			}
+		}
+
+		if (bOnlyDetachIfReachable && !bCanReachPlayer)
+		{
+			continue;
+		}
+
+		// 3. Compute a clean ejection velocity toward the resolved floor NavMesh point
+		const FVector LaunchVel = bFoundLandingNav
+			                          ? ComputeDetachLaunchVelocity(MinionActor->GetActorLocation(), SafeLandingNavLoc)
+			                          : FVector(OutwardDir.X * 160.0f, OutwardDir.Y * 160.0f, 220.0f);
+
+		// If detaching while player is unreachable, anchor the minion to the safe floor below the arch
+		if (!bCanReachPlayer && bFoundLandingNav)
+		{
+			MinionInterface->SetInteractableWaitAnchor(SafeLandingNavLoc);
 		}
 
 		if (IsValid(ThrowTarget))
 		{
-			ThrowTarget->ReleaseMinion(MinionActor, FVector::ZeroVector, false);
+			ThrowTarget->ReleaseMinion(MinionActor, LaunchVel, false);
 		}
 		else
 		{
-			MinionInterface->DetachFromThrowTarget(FVector(0.0f, 0.0f, 220.0f), false);
+			MinionInterface->DetachFromThrowTarget(LaunchVel, false);
+		}
+
+		// Apply AFTER detach so the resolved floor NavMesh overrides any internal lever-pivot anchor
+		if (!bCanReachPlayer && bFoundLandingNav)
+		{
+			MinionInterface->SetInteractableWaitAnchor(SafeLandingNavLoc);
 		}
 
 		++RecalledCount;
