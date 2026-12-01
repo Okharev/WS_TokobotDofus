@@ -10,6 +10,12 @@ public class WS_TokobotDofusEditorTarget : TargetRules
 		Type = TargetType.Editor;
 		DefaultBuildSettings = BuildSettingsVersion.V7;
 
-		ExtraModuleNames.AddRange( new string[] { "WS_TokobotDofus" } );
+		ExtraModuleNames.AddRange( new[] { "WS_TokobotDofus" } );
+		RegisterModulesCreatedByRider();
+	}
+
+	private void RegisterModulesCreatedByRider()
+	{
+		ExtraModuleNames.AddRange(new[] { "WS_TokobotDofusUncooked" });
 	}
 }
