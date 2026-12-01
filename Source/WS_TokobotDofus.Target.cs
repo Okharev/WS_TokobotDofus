@@ -11,5 +11,11 @@ public class WS_TokobotDofusTarget : TargetRules
 		DefaultBuildSettings = BuildSettingsVersion.V7;
 
 		ExtraModuleNames.AddRange( new string[] { "WS_TokobotDofus" } );
+		RegisterModulesCreatedByRider();
+	}
+
+	private void RegisterModulesCreatedByRider()
+	{
+		ExtraModuleNames.AddRange(new string[] { "WS_TokobotDofusUncooked" });
 	}
 }
