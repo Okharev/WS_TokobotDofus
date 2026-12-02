@@ -75,6 +75,14 @@ private:
 		float StrafeRightPhaseOffset = 0.0f;
 		float BackwardPhaseOffset = 0.0f;
 		bool bLockRootHorizontalTranslation = false;
+		
+		float JumpBlendInTime = 0.06f;
+		float JumpTakeoffStartFraction = 0.25f;
+		float JumpApexFraction = 0.50f;
+		float JumpFallEndFraction = 0.70f;
+		float JumpTakeoffPlayRate = 1.25f;
+		float JumpFallRefVelocityZ = -1000.0f;
+		float JumpTimeInterpSpeed = 14.0f;
 	};
 
 	// --- Worker-Thread State ---
@@ -97,7 +105,8 @@ private:
 	bool bActiveTurnIsLeft = false;
 	bool bActiveTurnIs90 = false;
 	bool bWasFalling = false;
-
+	bool bJumpTakeoffFinished = false;
+	
 	// --- Helpers (Worker Thread Only) ---
 	static float WrapPhase(float Phase);
 	static void SampleSequenceAtTime(

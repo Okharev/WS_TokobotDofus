@@ -18,7 +18,8 @@ public class WS_TokobotDofus : ModuleRules
 			"AIModule",                 // Required for AAIController
 			"NavigationSystem",         // Required for ProjectPointToNavigation
 			"GameplayStateTreeModule",  // Required for UStateTreeAIComponent
-			"StateTreeModule"           // Required for FStateTreeEvent
+			"StateTreeModule",           // Required for FStateTreeEvent
+			"AnimGraphRuntime"
 		});
 
 		PrivateDependencyModuleNames.AddRange(new string[] { });
