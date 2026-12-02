@@ -28,14 +28,18 @@ void UMinionThrowTargetingComponent::BeginPlay()
 		CachedLockOnComponent = OwnerActor->FindComponentByClass<UCombatLockOnComponent>();
 	}
 
-	if (UWorld* World = GetWorld())
+	// [UPDATED] Only start the background timer at BeginPlay if targeting isn't gated to Throw Stance.
+	if (!bEvaluateOnlyInThrowStance || bIsInThrowStance)
 	{
-		World->GetTimerManager().SetTimer(
-			EvaluationTimerHandle,
-			this,
-			&UMinionThrowTargetingComponent::EvaluateTargets,
-			EvaluationInterval,
-			true);
+		if (UWorld* World = GetWorld())
+		{
+			World->GetTimerManager().SetTimer(
+				EvaluationTimerHandle,
+				this,
+				&UMinionThrowTargetingComponent::EvaluateTargets,
+				EvaluationInterval,
+				true);
+		}
 	}
 
 	UpdateDebugTickState();
@@ -48,6 +52,16 @@ void UMinionThrowTargetingComponent::EndPlay(const EEndPlayReason::Type EndPlayR
 		World->GetTimerManager().ClearTimer(EvaluationTimerHandle);
 	}
 
+	for (const TWeakObjectPtr<UMinionThrowTargetComponent>& CandWeak : ActiveConeCandidates)
+	{
+		if (UMinionThrowTargetComponent* CandComp = CandWeak.Get())
+		{
+			CandComp->NotifyFocusState(false, false);
+		}
+	}
+	ActiveConeCandidates.Reset();
+	OccludedConeCandidates.Reset();
+
 	if (LockedTarget.IsValid())
 	{
 		LockedTarget->NotifyFocusState(false, false);
@@ -55,6 +69,71 @@ void UMinionThrowTargetingComponent::EndPlay(const EEndPlayReason::Type EndPlayR
 	}
 
 	Super::EndPlay(EndPlayReason);
+}
+
+// [ADDED] Drives Throw Stance state, forces instant frame-0 re-evaluation on entry, and broadcasts to UI.
+void UMinionThrowTargetingComponent::SetThrowStanceActive(bool bNewActive)
+{
+	if (bIsInThrowStance == bNewActive)
+	{
+		return;
+	}
+
+	bIsInThrowStance = bNewActive;
+
+	if (UWorld* World = GetWorld())
+	{
+		if (bIsInThrowStance)
+		{
+			// Immediate evaluation avoids waiting up to EvaluationInterval (50ms) before the reticle appears.
+			EvaluateTargets();
+
+			if (!World->GetTimerManager().IsTimerActive(EvaluationTimerHandle))
+			{
+				World->GetTimerManager().SetTimer(
+					EvaluationTimerHandle,
+					this,
+					&UMinionThrowTargetingComponent::EvaluateTargets,
+					EvaluationInterval,
+					true);
+			}
+		}
+		else if (bEvaluateOnlyInThrowStance)
+		{
+			World->GetTimerManager().ClearTimer(EvaluationTimerHandle);
+			ClearCurrentFocusAndCandidates();
+		}
+	}
+
+	OnThrowStanceChanged.Broadcast(bIsInThrowStance);
+}
+
+// [ADDED] Checks whether a throw target belongs to the enemy currently Z-Targeted by UCombatLockOnComponent.
+bool UMinionThrowTargetingComponent::IsTargetCombatLocked(const UMinionThrowTargetComponent* TargetComp) const
+{
+	return TargetComp != nullptr && TargetComp == ResolveCombatLockedThrowTarget();
+}
+
+// [ADDED] Cleanly clears active cone highlights and focused lock when pausing evaluation outside Throw Stance.
+void UMinionThrowTargetingComponent::ClearCurrentFocusAndCandidates()
+{
+	for (const TWeakObjectPtr<UMinionThrowTargetComponent>& CandWeak : ActiveConeCandidates)
+	{
+		if (UMinionThrowTargetComponent* CandComp = CandWeak.Get())
+		{
+			CandComp->NotifyFocusState(false, false);
+		}
+	}
+	ActiveConeCandidates.Reset();
+	OccludedConeCandidates.Reset();
+
+	if (UMinionThrowTargetComponent* PrevLocked = LockedTarget.Get())
+	{
+		PrevLocked->NotifyFocusState(false, false);
+		LockedTarget.Reset();
+		LockedTargetScore = 0.0f;
+		OnLockedTargetChanged.Broadcast(nullptr, PrevLocked);
+	}
 }
 
 void UMinionThrowTargetingComponent::UpdateDebugTickState()
