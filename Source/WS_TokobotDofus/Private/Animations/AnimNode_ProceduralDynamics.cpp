@@ -87,6 +87,11 @@ void FAnimNode_ProceduralDynamics::UpdateInternal(const FAnimationUpdateContext&
 			-Settings.MaxLeanRollDegrees,
 			Settings.MaxLeanRollDegrees);
 	}
+	else if (Settings.bEnableSpineLean && RuntimeSnapshot.bIsFalling)
+	{
+		const float VelZNorm = FMath::Clamp(RuntimeSnapshot.WorldVelocity.Z / 1000.0f, -1.0f, 1.0f);
+		TargetLeanPitch = -VelZNorm * Settings.AirSpinePitchDegrees;
+	}
 
 	LeanPitchSpring.Step(TargetLeanPitch, DeltaTime, Settings.LeanSpringFreqHz, Settings.LeanSpringDamping);
 	LeanRollSpring.Step(TargetLeanRoll, DeltaTime, Settings.LeanSpringFreqHz, Settings.LeanSpringDamping);
@@ -94,15 +99,18 @@ void FAnimNode_ProceduralDynamics::UpdateInternal(const FAnimationUpdateContext&
 	PreviousWorldVelocity = RuntimeSnapshot.WorldVelocity;
 	bHasPreviousVelocity = true;
 
-	// --- 2. Impulse-Driven Landing Compression ---
+	// --- 2. Impulse-Driven Takeoff Launch & Landing Compression ---
 	if (RuntimeSnapshot.bIsFalling)
 	{
-		// Track steepest downward velocity while airborne
+		if (!bWasFalling && Settings.bEnableLandingCompression && RuntimeSnapshot.WorldVelocity.Z > 100.0f)
+		{
+			// Brief downward pelvis lag as the capsule launches upward -> natural push-off anticipation & rebound
+			LandingDipSpring.AddImpulse(-Settings.TakeoffPelvisImpulse);
+		}
 		LastAirVelZ = FMath::Min(LastAirVelZ, RuntimeSnapshot.WorldVelocity.Z);
 	}
 	else if (bWasFalling)
 	{
-		// Touchdown frame: inject downward velocity kick into the pelvis spring
 		if (Settings.bEnableLandingCompression && LastAirVelZ < -120.0f)
 		{
 			const float ImpactAlpha = FMath::Clamp(
@@ -115,10 +123,8 @@ void FAnimNode_ProceduralDynamics::UpdateInternal(const FAnimationUpdateContext&
 	}
 	bWasFalling = RuntimeSnapshot.bIsFalling;
 
-	// Target is always 0 cm so the pelvis compresses on impulse and rebounds smoothly
 	LandingDipSpring.Step(0.0f, DeltaTime, Settings.LandingSpringFreqHz, Settings.LandingSpringDamping);
-	LandingDipSpring.Value = FMath::Clamp(LandingDipSpring.Value, -Settings.MaxLandingDipCm, 3.0f);
-
+	LandingDipSpring.Value = FMath::Clamp(LandingDipSpring.Value, -Settings.MaxLandingDipCm, Settings.MaxTakeoffStretchCm);
 	// --- 3. Lock-On Target LookAt ---
 	float TargetLookYaw = 0.0f;
 	float TargetLookPitch = 0.0f;

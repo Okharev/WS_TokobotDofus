@@ -89,6 +89,18 @@ struct FProceduralDynamicsSettings
 
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "LookAt|Spring", meta = (ClampMin = "0.5", ClampMax = "2.0"))
 	float LookAtSpringDamping = 0.95f;
+	
+	/** Brief downward pelvis lag on takeoff so feet visually push off the ground before springing upward. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Landing", meta = (ClampMin = "0.0"))
+	float TakeoffPelvisImpulse = 65.0f;
+
+	/** Upward pelvis stretch ceiling (cm) during jump launch rebound. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Landing", meta = (ClampMin = "0.0", ClampMax = "12.0", Units = "cm"))
+	float MaxTakeoffStretchCm = 4.5f;
+
+	/** Subtle torso pitch while airborne (chest opens slightly on rise, tucks slightly forward on fall). */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Lean", meta = (ClampMin = "0.0", ClampMax = "20.0"))
+	float AirSpinePitchDegrees = 9.0f;
 };
 
 /**
@@ -102,6 +114,36 @@ class WS_TOKOBOTDOFUS_API ULocomotionAnimSet : public UPrimaryDataAsset
 	GENERATED_BODY()
 
 public:
+	
+	// --- Platformer Two-Phase Jump ---
+	/** Fast blend-in duration on jump launch (0.05-0.08s keeps platformer jumps crisp). */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Tuning|Jump", meta = (ClampMin = "0.02", ClampMax = "0.25", Units = "s"))
+	float JumpBlendInTime = 0.06f;
+
+	/** Normalized clip position [0..1] where feet actually leave the ground (skips Mixamo's ground crouch). */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Tuning|Jump", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float JumpTakeoffStartFraction = 0.25f;
+
+	/** Normalized clip position [0..1] of the peak mid-air apex pose. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Tuning|Jump", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float JumpApexFraction = 0.50f;
+
+	/** Normalized clip position [0..1] of the full fall pose (set BEFORE Mixamo's baked landing frames). */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Tuning|Jump", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float JumpFallEndFraction = 0.70f;
+
+	/** Real-time playback speed during takeoff (JumpTakeoffStartFraction -> JumpApexFraction). */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Tuning|Jump", meta = (ClampMin = "0.5", ClampMax = "3.0"))
+	float JumpTakeoffPlayRate = 1.25f;
+
+	/** Downward Velocity.Z (cm/s) that maps to full JumpFallEndFraction. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Tuning|Jump", meta = (ClampMax = "-100.0", Units = "cm/s"))
+	float JumpFallRefVelocityZ = -1000.0f;
+
+	/** How smoothly the fall pose tracks downward Velocity.Z after apex. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Tuning|Jump", meta = (ClampMin = "2.0", ClampMax = "30.0"))
+	float JumpTimeInterpSpeed = 14.0f;
+	
 	// --- Procedural Dynamics (Lean, Landing Compression, Lock-On LookAt) ---
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Tuning|ProceduralDynamics")
 	FProceduralDynamicsSettings ProceduralDynamics;

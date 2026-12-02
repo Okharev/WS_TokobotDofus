@@ -58,6 +58,7 @@ void FAnimNode_MixamoLocomotion::Initialize_AnyThread(const FAnimationInitialize
 	bActiveTurnIsLeft = false;
 	bActiveTurnIs90 = false;
 	bWasFalling = false;
+	bJumpTakeoffFinished = false;
 }
 
 void FAnimNode_MixamoLocomotion::PreUpdate(const UAnimInstance* InAnimInstance)
@@ -109,6 +110,14 @@ void FAnimNode_MixamoLocomotion::PreUpdate(const UAnimInstance* InAnimInstance)
 		CachedData.StrafeRightPhaseOffset = ActiveSet->StrafeRightPhaseOffset;
 		CachedData.BackwardPhaseOffset = ActiveSet->BackwardPhaseOffset;
 		CachedData.bLockRootHorizontalTranslation = ActiveSet->bLockRootHorizontalTranslation;
+	
+		CachedData.JumpBlendInTime = FMath::Max(ActiveSet->JumpBlendInTime, 0.02f);
+		CachedData.JumpTakeoffStartFraction = FMath::Clamp(ActiveSet->JumpTakeoffStartFraction, 0.0f, 1.0f);
+		CachedData.JumpApexFraction = FMath::Clamp(ActiveSet->JumpApexFraction, CachedData.JumpTakeoffStartFraction, 1.0f);
+		CachedData.JumpFallEndFraction = FMath::Clamp(ActiveSet->JumpFallEndFraction, CachedData.JumpApexFraction, 1.0f);
+		CachedData.JumpTakeoffPlayRate = FMath::Max(ActiveSet->JumpTakeoffPlayRate, 0.25f);
+		CachedData.JumpFallRefVelocityZ = FMath::Min(ActiveSet->JumpFallRefVelocityZ, -100.0f);
+		CachedData.JumpTimeInterpSpeed = FMath::Max(ActiveSet->JumpTimeInterpSpeed, 2.0f);
 	}
 }
 
@@ -160,10 +169,24 @@ void FAnimNode_MixamoLocomotion::Update_AnyThread(const FAnimationUpdateContext&
 		TargetState = ELocomotionState::Idle;
 	}
 
+	// Seed JumpTime on airborne entry:
+	// - Real jump (Vel.Z > 100): start immediately at toes-off (skips Mixamo's ground crouch)
+	// - Ledge drop (Vel.Z <= 100): start straight at apex/fall without replaying a takeoff
 	if (RuntimeSnapshot.bIsFalling && !bWasFalling)
 	{
-		JumpTime = 0.0f;
+		const float PlayLen = CachedData.Jump ? CachedData.Jump->GetPlayLength() : 0.0f;
+		if (RuntimeSnapshot.WorldVelocity.Z > 100.0f)
+		{
+			JumpTime = CachedData.JumpTakeoffStartFraction * PlayLen;
+			bJumpTakeoffFinished = false;
+		}
+		else
+		{
+			JumpTime = CachedData.JumpApexFraction * PlayLen;
+			bJumpTakeoffFinished = true;
+		}
 	}
+	
 	if (TargetState == ELocomotionState::TurnInPlace && PrevTargetState != ELocomotionState::TurnInPlace)
 	{
 		TurnTime = 0.0f;
@@ -178,7 +201,15 @@ void FAnimNode_MixamoLocomotion::Update_AnyThread(const FAnimationUpdateContext&
 	// 2. Smoothly Crossfade State Weights
 	const bool bUseFastBlend = (TargetState == ELocomotionState::Jump) ||
 	                           (PrevTargetState == ELocomotionState::TurnInPlace && bMovingOrAccel);
-	const float BlendDuration = bUseFastBlend ? CachedData.FastBlendTime : CachedData.StateBlendTime;
+	float BlendDuration = CachedData.StateBlendTime;
+	if (TargetState == ELocomotionState::Jump)
+	{
+		BlendDuration = CachedData.JumpBlendInTime;
+	}
+	else if (PrevTargetState == ELocomotionState::TurnInPlace && bMovingOrAccel)
+	{
+		BlendDuration = CachedData.FastBlendTime;
+	}
 	const float WeightStep = DeltaTime / BlendDuration;
 
 	float WeightSum = 0.0f;
@@ -298,9 +329,33 @@ void FAnimNode_MixamoLocomotion::Update_AnyThread(const FAnimationUpdateContext&
 		TurnTime += DeltaTime * TurnPlayRate;
 	}
 
+	// Two-phase platformer jump clock:
+	// Phase 1: Immediate time-driven launch from TakeoffStart -> Apex (never freezes at high JumpZVelocity)
+	// Phase 2: Smooth Velocity.Z scrub from Apex -> FallEnd once descending
 	if (StateWeights[static_cast<int32>(ELocomotionState::Jump)] > KINDA_SMALL_NUMBER && CachedData.Jump)
 	{
-		JumpTime = FMath::Min(JumpTime + DeltaTime, CachedData.Jump->GetPlayLength());
+		const float PlayLen = CachedData.Jump->GetPlayLength();
+		const float ApexTime = CachedData.JumpApexFraction * PlayLen;
+
+		if (!bJumpTakeoffFinished)
+		{
+			JumpTime += DeltaTime * CachedData.JumpTakeoffPlayRate;
+			if (JumpTime >= ApexTime || RuntimeSnapshot.WorldVelocity.Z <= 0.0f)
+			{
+				bJumpTakeoffFinished = true;
+			}
+		}
+
+		if (bJumpTakeoffFinished)
+		{
+			const float FallAlpha = FMath::GetMappedRangeValueClamped(
+				FVector2D(0.0f, CachedData.JumpFallRefVelocityZ),
+				FVector2D(0.0f, 1.0f),
+				RuntimeSnapshot.WorldVelocity.Z);
+
+			const float TargetFrac = FMath::Lerp(CachedData.JumpApexFraction, CachedData.JumpFallEndFraction, FallAlpha);
+			JumpTime = FMath::FInterpTo(JumpTime, TargetFrac * PlayLen, DeltaTime, CachedData.JumpTimeInterpSpeed);
+		}
 	}
 }
 
@@ -308,18 +363,25 @@ void FAnimNode_MixamoLocomotion::Evaluate_AnyThread(FPoseContext& Output)
 {
 	Output.ResetToRefPose();
 
+	// Apply S-curve easing to linear StateWeights so jump takeoff & state transitions never feel mechanical
+	constexpr int32 StateCount = static_cast<int32>(ELocomotionState::Count);
+	float EvalWeights[StateCount];
+	float EvalSum = 0.0f;
 	int32 ActiveCount = 0;
 	int32 SingleActiveIdx = -1;
-	for (int32 i = 0; i < static_cast<int32>(ELocomotionState::Count); ++i)
+
+	for (int32 i = 0; i < StateCount; ++i)
 	{
-		if (StateWeights[i] > KINDA_SMALL_NUMBER)
+		EvalWeights[i] = FMath::SmoothStep(0.0f, 1.0f, StateWeights[i]);
+		if (EvalWeights[i] > KINDA_SMALL_NUMBER)
 		{
 			++ActiveCount;
 			SingleActiveIdx = i;
+			EvalSum += EvalWeights[i];
 		}
 	}
 
-	if (ActiveCount == 0)
+	if (ActiveCount == 0 || EvalSum <= KINDA_SMALL_NUMBER)
 	{
 		return;
 	}
@@ -331,6 +393,12 @@ void FAnimNode_MixamoLocomotion::Evaluate_AnyThread(FPoseContext& Output)
 		return;
 	}
 
+	const float InvEvalSum = 1.0f / EvalSum;
+	for (int32 i = 0; i < StateCount; ++i)
+	{
+		EvalWeights[i] *= InvEvalSum;
+	}
+
 	FEvalPoseBuffer AccumBuffer;
 	FEvalPoseBuffer StateBuffer;
 	FEvalPoseBuffer BlendedBuffer;
@@ -340,9 +408,9 @@ void FAnimNode_MixamoLocomotion::Evaluate_AnyThread(FPoseContext& Output)
 
 	float AccumulatedWeight = 0.0f;
 
-	for (int32 i = 0; i < static_cast<int32>(ELocomotionState::Count); ++i)
+	for (int32 i = 0; i < StateCount; ++i)
 	{
-		const float W = StateWeights[i];
+		const float W = EvalWeights[i];
 		if (W <= KINDA_SMALL_NUMBER)
 		{
 			continue;
