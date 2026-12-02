@@ -44,6 +44,19 @@ struct FLocomotionRuntimeSnapshot
 
 	UPROPERTY(BlueprintReadOnly, Category = "Locomotion")
 	bool bIsLockedOn = false;
+	
+	// Add inside FLocomotionRuntimeSnapshot in PlayerLocomotionAnimInstance.h:
+	UPROPERTY(BlueprintReadOnly, Category = "Locomotion")
+	FVector ActorLocation = FVector::ZeroVector;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Locomotion")
+	FRotator MeshRelativeRotation = FRotator(0.0f, -90.0f, 0.0f);
+
+	UPROPERTY(BlueprintReadOnly, Category = "Locomotion|Combat")
+	FVector LockedTargetLocation = FVector::ZeroVector;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Locomotion|Combat")
+	bool bHasLockedTarget = false;
 };
 
 UCLASS()

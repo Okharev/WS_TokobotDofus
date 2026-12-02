@@ -98,6 +98,24 @@ void UPlayerLocomotionAnimInstance::CaptureSnapshotForNode(
 	OutSnapshot.bIsFalling = CachedMovement->IsFalling();
 	OutSnapshot.bIsLockedOn = IsValid(CachedLockOn) ? CachedLockOn->IsLockedOn() : false;
 
+	OutSnapshot.ActorLocation = CachedCharacter->GetActorLocation();
+
+	if (const USkeletalMeshComponent* MeshComp = CachedCharacter->GetMesh())
+	{
+		OutSnapshot.MeshRelativeRotation = MeshComp->GetRelativeRotation();
+	}
+
+	if (OutSnapshot.bIsLockedOn && IsValid(CachedLockOn))
+	{
+		OutSnapshot.bHasLockedTarget = true;
+		OutSnapshot.LockedTargetLocation = CachedLockOn->GetLockedTargetLocation();
+	}
+	else
+	{
+		OutSnapshot.bHasLockedTarget = false;
+		OutSnapshot.LockedTargetLocation = FVector::ZeroVector;
+	}
+	
 	const FVector LocalVel = Rot.UnrotateVector(Vel2D);
 	OutSnapshot.LocalVelocity2D = FVector2D(LocalVel.X, LocalVel.Y);
 

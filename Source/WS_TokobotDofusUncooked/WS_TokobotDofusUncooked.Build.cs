@@ -14,6 +14,7 @@ public class WS_TokobotDofusUncooked : ModuleRules
 			"Engine",
 			"AnimGraph",
 			"BlueprintGraph",
+			"AnimGraphRuntime",
 			"WS_TokobotDofus"
 		});
 	}
