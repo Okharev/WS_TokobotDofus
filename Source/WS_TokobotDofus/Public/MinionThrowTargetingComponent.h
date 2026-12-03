@@ -18,6 +18,11 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(
 	AActor*, ThrownMinion,
 	UMinionThrowTargetComponent*, TargetComponent);
 
+// [ADDED] Broadcasts when Throw Stance is entered or exited so HUD/Reticle stays purely event-driven.
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(
+	FOnThrowStanceChangedSignature,
+	bool, bIsInThrowStance);
+
 /**
  * Attach to the Player Character alongside UMinionSquadComponent and UCombatLockOnComponent.
  * Scores throw targets inside the camera view cone and automatically prioritizes the Z-Targeted enemy.
@@ -42,7 +47,24 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "MinionThrow|Events")
 	FOnMinionThrownAtTargetSignature OnMinionThrown;
 
-	// --- Single-Tap Gameplay API ---
+	// [ADDED] Bind your HUD / Reticle refresh function here alongside OnLockedTargetChanged.
+	UPROPERTY(BlueprintAssignable, Category = "MinionThrow|Events")
+	FOnThrowStanceChangedSignature OnThrowStanceChanged;
+
+	// --- Stance & Single-Tap Gameplay API ---
+
+	/** [ADDED] Call from your Input/Stance logic when entering or exiting Throw Stance. */
+	UFUNCTION(BlueprintCallable, Category = "MinionThrow")
+	void SetThrowStanceActive(bool bNewActive);
+
+	/** [ADDED] Returns true while the player is currently in Throw Stance. */
+	UFUNCTION(BlueprintPure, Category = "MinionThrow")
+	bool IsInThrowStance() const { return bIsInThrowStance; }
+
+	/** [ADDED] True if TargetComp belongs to the currently Z-Targeted combat enemy (useful for reticle styling). */
+	UFUNCTION(BlueprintPure, Category = "MinionThrow")
+	bool IsTargetCombatLocked(const UMinionThrowTargetComponent* TargetComp) const;
+
 	/** Single-tap instant throw at the best-scored locked target. Returns true if a minion was launched. */
 	UFUNCTION(BlueprintCallable, Category = "MinionThrow")
 	bool TryThrowMinionAtLockedTarget();
@@ -56,6 +78,14 @@ public:
 
 protected:
 	// --- Cone & Scoring Tuning ---
+
+	/**
+	 * [ADDED] If true, pauses the EvaluationInterval timer outside Throw Stance and clears focus on exit.
+	 * Leave false if you also allow quick single-tap throws without entering Throw Stance.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MinionThrow|Targeting")
+	bool bEvaluateOnlyInThrowStance = false;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MinionThrow|Targeting",
 		meta = (ClampMin = "0.02", ClampMax = "0.25", Units = "s"))
 	float EvaluationInterval = 0.05f;
@@ -127,6 +157,7 @@ private:
 	};
 
 	void EvaluateTargets();
+	void ClearCurrentFocusAndCandidates(); // [ADDED]
 	UMinionThrowTargetComponent* ResolveCombatLockedThrowTarget() const;
 	bool GetPlayerViewPoint(FVector& OutViewLoc, FVector& OutViewForward) const;
 	bool HasLineOfSightToTarget(const FVector& TraceStart, const UMinionThrowTargetComponent* TargetComp) const;
@@ -146,4 +177,7 @@ private:
 	TArray<TWeakObjectPtr<UMinionThrowTargetComponent>> OccludedConeCandidates;
 
 	FTimerHandle EvaluationTimerHandle;
+
+	// [ADDED] Runtime stance flag driven via SetThrowStanceActive().
+	bool bIsInThrowStance = false;
 };

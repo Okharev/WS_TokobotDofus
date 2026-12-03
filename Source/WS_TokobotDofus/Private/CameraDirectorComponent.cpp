@@ -10,14 +10,67 @@
 #include "GameFramework/SpringArmComponent.h"
 #include "CombatLockOnSubsystem.h"
 #include "CollisionQueryParams.h"
+#include "CollisionShape.h"
 #include "DrawDebugHelpers.h"
 #include "Engine/World.h"
+
+// ============================================================================
+// ULockOnCameraFOVModifier
+// ============================================================================
+
+bool ULockOnCameraFOVModifier::ModifyCamera(float DeltaTime, FMinimalViewInfo& InOutPOV)
+{
+	if (FMath::IsNearlyEqual(CurrentFOVOffset, TargetFOVOffset, 0.01f))
+	{
+		CurrentFOVOffset = TargetFOVOffset;
+	}
+	else
+	{
+		CurrentFOVOffset = FMath::FInterpTo(CurrentFOVOffset, TargetFOVOffset, DeltaTime, InterpSpeed);
+	}
+
+	if (FMath::Abs(CurrentFOVOffset) > KINDA_SMALL_NUMBER)
+	{
+		InOutPOV.FOV = FMath::Clamp(InOutPOV.FOV + CurrentFOVOffset, 40.0f, 130.0f);
+	}
+
+	// Return false so other modifiers (camera shakes, sprint FOV, hit effects) continue to stack.
+	return false;
+}
+
+// ============================================================================
+// UCameraDirectorComponent
+// ============================================================================
 
 UCameraDirectorComponent::UCameraDirectorComponent()
 {
 	// Tick stays disabled during normal exploration and only runs during lock-on, center-snap, or arm restore.
 	PrimaryComponentTick.bCanEverTick = true;
 	PrimaryComponentTick.bStartWithTickEnabled = false;
+}
+
+void UCameraDirectorComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	// Restore ProbeSize cleanly if we were destroyed mid-lock
+	if (CachedSpringArm.IsValid() && bHasCachedSpringArmBase)
+	{
+		CachedSpringArm->ProbeSize = BaseProbeSize;
+	}
+
+	// Clean up our additive FOV modifier from PlayerCameraManager
+	if (CachedFOVModifier.IsValid())
+	{
+		if (APlayerController* PC = Cast<APlayerController>(GetOwner()))
+		{
+			if (PC->PlayerCameraManager)
+			{
+				PC->PlayerCameraManager->RemoveCameraModifier(CachedFOVModifier.Get());
+			}
+		}
+		CachedFOVModifier.Reset();
+	}
+
+	Super::EndPlay(EndPlayReason);
 }
 
 void UCameraDirectorComponent::PushZone(ACameraZoneActor* Zone)
@@ -69,8 +122,9 @@ void UCameraDirectorComponent::BeginVoidFallCamera(bool bWatchFallingPlayer, flo
 		return;
 	}
 
-	// Cancel lock-on, center snap, and movement basis latch immediately
+	// Cancel lock-on, center snap, indoor FOV boost, and movement basis latch immediately
 	SetCombatLockTarget(nullptr);
+	ResetIndoorAdaptation(/*bImmediate=*/ false);
 	bCenterSnapActive = false;
 	NotifyMoveInputReleased();
 
@@ -161,6 +215,7 @@ void UCameraDirectorComponent::EndVoidFallCameraAndSnapToPlayer(const FRotator& 
 	bZoneStackLocked = false;
 	bVoidWatchActive = false;
 	NotifyMoveInputReleased();
+	ResetIndoorAdaptation(/*bImmediate=*/ true);
 
 	PC->SetControlRotation(DesiredRespawnControlRot);
 
@@ -169,6 +224,7 @@ void UCameraDirectorComponent::EndVoidFallCameraAndSnapToPlayer(const FRotator& 
 		CachedSpringArm->TargetArmLength = BaseTargetArmLength;
 		CachedSpringArm->SocketOffset = BaseSocketOffset;
 		CachedSpringArm->TargetOffset = BaseTargetOffset;
+		CachedSpringArm->ProbeSize = BaseProbeSize;
 		bSpringArmNeedsRestore = false;
 
 		if (!bSpringArmLagFlushing)
@@ -212,10 +268,24 @@ void UCameraDirectorComponent::SetCombatLockTarget(UCombatLockOnTargetComponent*
 	ActiveLockTarget = NewTarget;
 	CachedSecondaryTargets.Reset();
 	SecondaryScanTimeRemaining = 0.0f;
+	IndoorSpatialProbeTimeRemaining = 0.0f;
 
 	if (IsValid(NewTarget))
 	{
 		InitializeDuelSide(NewTarget);
+
+		// Only hard-reset smoothing states on fresh lock acquisition; preserve smoothness when cycling targets
+		if (!bWasLocked)
+		{
+			SmoothedDuelSideSign = DuelSideSign;
+			SmoothedSpaceAlpha = 1.0f;
+			TargetCorridorCenterAlpha = 0.0f;
+			SmoothedCorridorCenterAlpha = 0.0f;
+			TargetCeilingPitchLimit = LockPitchMin;
+			SmoothedCeilingPitchLimit = LockPitchMin;
+			LastUnconstrainedArmLength = BaseTargetArmLength + LockExtraArmLength;
+		}
+
 		bCenterSnapActive = false;
 		bSpringArmNeedsRestore = false;
 		bIsBasisLatched = false;
@@ -224,6 +294,7 @@ void UCameraDirectorComponent::SetCombatLockTarget(UCombatLockOnTargetComponent*
 	else if (bWasLocked)
 	{
 		bSpringArmNeedsRestore = true;
+		ResetIndoorAdaptation(/*bImmediate=*/ false);
 
 		const bool bWasMoving = bHasValidBasis && (GFrameCounter - LastMoveInputFrame) <= 2;
 		if (bWasMoving)
@@ -250,6 +321,7 @@ bool UCameraDirectorComponent::EnsureSpringArmCached(APawn* Pawn)
 		if (CachedSpringArm.IsValid())
 		{
 			BaseTargetArmLength = CachedSpringArm->TargetArmLength;
+			BaseProbeSize = CachedSpringArm->ProbeSize;
 			BaseSocketOffset = CachedSpringArm->SocketOffset;
 			BaseTargetOffset = CachedSpringArm->TargetOffset;
 			bHasCachedSpringArmBase = true;
@@ -261,6 +333,182 @@ bool UCameraDirectorComponent::EnsureSpringArmCached(APawn* Pawn)
 	}
 
 	return CachedSpringArm.IsValid() && bHasCachedSpringArmBase;
+}
+
+ULockOnCameraFOVModifier* UCameraDirectorComponent::EnsureFOVModifier(APlayerController* PC)
+{
+	if (!PC || !PC->PlayerCameraManager)
+	{
+		return nullptr;
+	}
+
+	if (!CachedFOVModifier.IsValid())
+	{
+		CachedFOVModifier = Cast<ULockOnCameraFOVModifier>(
+			PC->PlayerCameraManager->AddNewCameraModifier(ULockOnCameraFOVModifier::StaticClass()));
+	}
+
+	return CachedFOVModifier.Get();
+}
+
+void UCameraDirectorComponent::ResetIndoorAdaptation(bool bImmediate)
+{
+	TargetCorridorCenterAlpha = 0.0f;
+	TargetCeilingPitchLimit = LockPitchMin;
+
+	if (bImmediate)
+	{
+		SmoothedCorridorCenterAlpha = 0.0f;
+		SmoothedCeilingPitchLimit = LockPitchMin;
+		SmoothedSpaceAlpha = 1.0f;
+	}
+
+	if (CachedFOVModifier.IsValid())
+	{
+		if (bImmediate)
+		{
+			CachedFOVModifier->SnapFOVOffsetToZero();
+		}
+		else
+		{
+			CachedFOVModifier->SetTargetFOVOffset(0.0f, 5.0f);
+		}
+	}
+}
+
+void UCameraDirectorComponent::BuildIndoorProbeQueryParams(
+	const APawn* Pawn,
+	const UCombatLockOnTargetComponent* PrimaryTarget,
+	FCollisionQueryParams& OutParams) const
+{
+	OutParams = FCollisionQueryParams(SCENE_QUERY_STAT(LockOnIndoorProbe), false, Pawn);
+	if (Pawn)
+	{
+		OutParams.AddIgnoredActor(Pawn);
+	}
+	if (PrimaryTarget && PrimaryTarget->GetOwner())
+	{
+		OutParams.AddIgnoredActor(PrimaryTarget->GetOwner());
+	}
+	for (const TWeakObjectPtr<UCombatLockOnTargetComponent>& WeakSec : CachedSecondaryTargets)
+	{
+		if (const UCombatLockOnTargetComponent* Sec = WeakSec.Get())
+		{
+			if (const AActor* SecOwner = Sec->GetOwner())
+			{
+				OutParams.AddIgnoredActor(SecOwner);
+			}
+		}
+	}
+}
+
+void UCameraDirectorComponent::UpdateIndoorSpatialProbe(
+	const APawn* Pawn,
+	const UCombatLockOnTargetComponent* PrimaryTarget,
+	float PrimaryYaw,
+	float SingleDuelMag)
+{
+	UWorld* World = GetWorld();
+	if (!World || !Pawn || !CachedSpringArm.IsValid())
+	{
+		return;
+	}
+
+	FCollisionQueryParams QueryParams;
+	BuildIndoorProbeQueryParams(Pawn, PrimaryTarget, QueryParams);
+
+	const ECollisionChannel ProbeChan = CachedSpringArm->ProbeChannel.GetValue();
+	const float ActiveProbeSize = bEnforceSafeLockOnProbeSize
+		                              ? FMath::Max(BaseProbeSize, MinLockOnProbeSize)
+		                              : BaseProbeSize;
+	const FCollisionShape SideProbeSphere = FCollisionShape::MakeSphere(ActiveProbeSize + 4.0f);
+
+	// Anchor spatial probes at the SpringArm's stable base origin (never shifted into a wall)
+	const FVector ProbeOrigin = CachedSpringArm->GetComponentLocation() + BaseTargetOffset;
+	const float ProbeDist = FMath::Clamp(LastUnconstrainedArmLength, BaseTargetArmLength, 650.0f);
+	const float ProbePitch = FMath::Clamp(BaseLockPitch, LockPitchMin, LockPitchMax);
+
+	auto SweepCandidateClearance = [&](float CandidateYaw, FVector& OutEndPoint) -> float
+	{
+		const FRotator CandRot(ProbePitch, FRotator::NormalizeAxis(CandidateYaw), 0.0f);
+		const FVector CandEnd = ProbeOrigin - (CandRot.Vector() * ProbeDist);
+		FHitResult Hit;
+		const bool bHit = World->SweepSingleByChannel(
+			Hit, ProbeOrigin, CandEnd, FQuat::Identity, ProbeChan, SideProbeSphere, QueryParams);
+
+		OutEndPoint = bHit ? Hit.Location : CandEnd;
+		return bHit ? FMath::Clamp(Hit.Time, 0.0f, 1.0f) : 1.0f;
+	};
+
+	// 1. 3-Candidate Side & Corridor Negotiation (Current 3/4, Opposite 3/4, Centerline)
+	FVector CurrEnd, OppEnd, CenterEnd;
+	float CurrRatio = SweepCandidateClearance(PrimaryYaw + (SingleDuelMag * DuelSideSign), CurrEnd);
+	float OppRatio = SweepCandidateClearance(PrimaryYaw - (SingleDuelMag * DuelSideSign), OppEnd);
+	const float CenterRatio = SweepCandidateClearance(PrimaryYaw, CenterEnd);
+
+	// Flip duel side smoothly if current side is pinned against a wall and opposite side is meaningfully clearer
+	const double Now = World->GetTimeSeconds();
+	const bool bCooldownElapsed = (Now - LastSideFlipTime) >= SideFlipCooldown;
+	if (bCooldownElapsed
+		&& CurrRatio < SideFlipTriggerClearance
+		&& OppRatio > (CurrRatio + SideFlipHysteresis))
+	{
+		DuelSideSign = -DuelSideSign;
+		LastSideFlipTime = Now;
+		Swap(CurrRatio, OppRatio);
+		Swap(CurrEnd, OppEnd);
+	}
+
+	// If walls crowd the active side (or both sides in a corridor), blend oblique yaw toward centerline
+	const float SideTightness = 1.0f - FMath::Clamp(
+		CurrRatio / FMath::Max(CorridorNarrowThreshold, KINDA_SMALL_NUMBER), 0.0f, 1.0f);
+	const bool bCenterIsClearer = CenterRatio > (CurrRatio + 0.10f);
+	const bool bBothSidesCramped = FMath::Max(CurrRatio, OppRatio) < CorridorNarrowThreshold;
+	TargetCorridorCenterAlpha = (bCenterIsClearer || bBothSidesCramped) ? SideTightness : 0.0f;
+
+	// 2. Overhead Ceiling Probe (automatically flattens downward pitch under low roofs/doorways)
+	const FVector CeilingEnd = ProbeOrigin + FVector(0.0f, 0.0f, CeilingProbeHeight);
+	FHitResult CeilingHit;
+	const bool bHitCeiling = World->SweepSingleByChannel(
+		CeilingHit,
+		ProbeOrigin,
+		CeilingEnd,
+		FQuat::Identity,
+		ProbeChan,
+		FCollisionShape::MakeSphere(24.0f),
+		QueryParams);
+
+	if (bHitCeiling)
+	{
+		// Exact trigonometry: L * sin(|pitch|) <= AvailableCeilingRise
+		const float AvailableRise = FMath::Max(0.0f, CeilingHit.Distance - CeilingClearanceMargin);
+		const float RefArm = FMath::Max(CachedSpringArm->TargetArmLength, MinIndoorArmLength);
+		const float SinMaxDown = FMath::Clamp(AvailableRise / RefArm, 0.0f, 1.0f);
+		const float MaxDownDeg = FMath::RadiansToDegrees(FMath::Asin(SinMaxDown));
+		TargetCeilingPitchLimit = FMath::Clamp(-MaxDownDeg, LockPitchMin, IndoorCeilingFlatPitchMax);
+	}
+	else
+	{
+		TargetCeilingPitchLimit = LockPitchMin;
+	}
+
+	if (bDebugDrawLockFraming)
+	{
+		auto RatioToColor = [](float Ratio) -> FColor
+		{
+			if (Ratio > 0.75f) return FColor::Green;
+			if (Ratio > 0.45f) return FColor::Orange;
+			return FColor::Red;
+		};
+		DrawDebugLine(World, ProbeOrigin, CurrEnd, RatioToColor(CurrRatio), false, IndoorSpatialProbeInterval, 0, 2.0f);
+		DrawDebugLine(World, ProbeOrigin, OppEnd, RatioToColor(OppRatio), false, IndoorSpatialProbeInterval, 0, 1.0f);
+		DrawDebugLine(World, ProbeOrigin, CenterEnd, FColor::Cyan, false, IndoorSpatialProbeInterval, 0, 1.0f);
+		if (bHitCeiling)
+		{
+			DrawDebugLine(World, ProbeOrigin, CeilingHit.Location, FColor::Purple, false, IndoorSpatialProbeInterval, 0, 1.5f);
+			DrawDebugSphere(World, CeilingHit.Location, 14.0f, 8, FColor::Purple, false, IndoorSpatialProbeInterval, 0, 1.5f);
+		}
+	}
 }
 
 void UCameraDirectorComponent::InitializeDuelSide(const UCombatLockOnTargetComponent* NewTarget)
@@ -344,11 +592,39 @@ void UCameraDirectorComponent::RefreshNearbyFramingTargets(
 		return A.DistSq < B.DistSq;
 	});
 
-	const int32 KeepCount = FMath::Min(Candidates.Num(), MaxSecondaryFramingTargets);
-	CachedSecondaryTargets.Reserve(KeepCount);
-	for (int32 Idx = 0; Idx < KeepCount; ++Idx)
+	// LOS-gate secondary targets on the camera probe channel so enemies in adjacent rooms
+	// never drag FocusPoint or inflate arm pullback through indoor walls.
+	const FVector EyeLoc = PlayerLoc + FVector(0.0f, 0.0f, 65.0f);
+	const ECollisionChannel TraceChannel = CachedSpringArm.IsValid()
+		                                       ? CachedSpringArm->ProbeChannel.GetValue()
+		                                       : ECC_Camera;
+
+	FCollisionQueryParams BaseLOSParams(SCENE_QUERY_STAT(LockOnSecondaryFramingLOS), false, Pawn);
+	BaseLOSParams.AddIgnoredActor(Pawn);
+	if (const AActor* PrimaryOwner = PrimaryTarget->GetOwner())
 	{
-		CachedSecondaryTargets.Add(Candidates[Idx].Target);
+		BaseLOSParams.AddIgnoredActor(PrimaryOwner);
+	}
+
+	CachedSecondaryTargets.Reserve(FMath::Min(Candidates.Num(), MaxSecondaryFramingTargets));
+	for (const FNearbyCandidate& Entry : Candidates)
+	{
+		if (CachedSecondaryTargets.Num() >= MaxSecondaryFramingTargets)
+		{
+			break;
+		}
+
+		FCollisionQueryParams CandParams = BaseLOSParams;
+		if (const AActor* SecOwner = Entry.Target->GetOwner())
+		{
+			CandParams.AddIgnoredActor(SecOwner);
+		}
+
+		FHitResult Hit;
+		if (!World->LineTraceSingleByChannel(Hit, EyeLoc, Entry.Target->GetLockWorldLocation(), TraceChannel, CandParams))
+		{
+			CachedSecondaryTargets.Add(Entry.Target);
+		}
 	}
 }
 
@@ -361,7 +637,9 @@ void UCameraDirectorComponent::UpdateFreeCameraLockOn(float DeltaTime, APlayerCo
 		return;
 	}
 
-	// 1. Periodically refresh closest secondary targets from the world subsystem (zero per-frame scan)
+	const bool bHasSpringArm = EnsureSpringArmCached(Pawn);
+
+	// 1. Periodically refresh closest visible secondary targets from the world subsystem
 	SecondaryScanTimeRemaining -= DeltaTime;
 	if (SecondaryScanTimeRemaining <= 0.0f)
 	{
@@ -380,7 +658,30 @@ void UCameraDirectorComponent::UpdateFreeCameraLockOn(float DeltaTime, APlayerCo
 		                         ? CurrentControlRot.Yaw
 		                         : PlayerToPrimary2D.Rotation().Yaw;
 
-	// 2. Compute smooth proximity weights for active secondary targets
+	// Compute single-target oblique duel angle magnitude early so spatial probes test the exact angle
+	const float DuelDistAlpha = FMath::Clamp(
+		(PrimaryDist - DuelAngleNearDistance) / FMath::Max(DuelAngleFarDistance - DuelAngleNearDistance, 1.0f),
+		0.0f,
+		1.0f);
+	const float SingleDuelMag = FMath::Lerp(SingleTargetNearYawAngle, SingleTargetFarYawAngle, DuelDistAlpha);
+
+	// 2. Periodically probe walls & ceiling automatically (0 placed actors needed)
+	if (bHasSpringArm)
+	{
+		IndoorSpatialProbeTimeRemaining -= DeltaTime;
+		if (IndoorSpatialProbeTimeRemaining <= 0.0f)
+		{
+			UpdateIndoorSpatialProbe(Pawn, TargetComp, PrimaryYaw, SingleDuelMag);
+			IndoorSpatialProbeTimeRemaining = IndoorSpatialProbeInterval;
+		}
+	}
+
+	// Smooth indoor negotiation scalars to guarantee zero snapping in corridors/doorways
+	SmoothedDuelSideSign = FMath::FInterpTo(SmoothedDuelSideSign, DuelSideSign, DeltaTime, DuelSideFlipInterpSpeed);
+	SmoothedCorridorCenterAlpha = FMath::FInterpTo(SmoothedCorridorCenterAlpha, TargetCorridorCenterAlpha, DeltaTime, 5.0f);
+	SmoothedCeilingPitchLimit = FMath::FInterpTo(SmoothedCeilingPitchLimit, TargetCeilingPitchLimit, DeltaTime, 5.5f);
+
+	// 3. Compute smooth proximity weights for active visible secondary targets
 	struct FActiveSecondary
 	{
 		FVector Location = FVector::ZeroVector;
@@ -417,13 +718,8 @@ void UCameraDirectorComponent::UpdateFreeCameraLockOn(float DeltaTime, APlayerCo
 
 	const float MultiTargetBlend = FMath::Clamp(MaxSecondaryWeight, 0.0f, 1.0f);
 
-	// 3. Solve Yaw: Single-Target 3/4 Duel Angle blended smoothly into Multi-Target Cluster Angle
-	const float DuelDistAlpha = FMath::Clamp(
-		(PrimaryDist - DuelAngleNearDistance) / FMath::Max(DuelAngleFarDistance - DuelAngleNearDistance, 1.0f),
-		0.0f,
-		1.0f);
-	const float SingleDuelMag = FMath::Lerp(SingleTargetNearYawAngle, SingleTargetFarYawAngle, DuelDistAlpha);
-	const float SingleYawOffset = SingleDuelMag * DuelSideSign;
+	// 4. Solve Yaw: Single-Target 3/4 Duel Angle blended with Multi-Target Cluster Angle & Corridor Centering
+	const float SingleYawOffset = SingleDuelMag * SmoothedDuelSideSign;
 
 	float MultiYawOffset = SingleYawOffset;
 	if (ActiveSecondaries.Num() > 0)
@@ -476,10 +772,12 @@ void UCameraDirectorComponent::UpdateFreeCameraLockOn(float DeltaTime, APlayerCo
 		}
 	}
 
-	const float FinalYawOffset = FMath::Lerp(SingleYawOffset, MultiYawOffset, MultiTargetBlend);
+	// Attenuate oblique yaw swing inside narrow corridors so camera aligns cleanly down the hallway axis
+	float FinalYawOffset = FMath::Lerp(SingleYawOffset, MultiYawOffset, MultiTargetBlend);
+	FinalYawOffset *= (1.0f - (SmoothedCorridorCenterAlpha * 0.85f));
 	const float DesiredYaw = FRotator::NormalizeAxis(PrimaryYaw + FinalYawOffset);
 
-	// 4. Solve Focus Point & World-Space Boom Pivot (TargetOffset)
+	// 5. Solve Focus Point & World-Space Boom Pivot (TargetOffset)
 	const FVector ClampedPrimaryLoc = PlayerLoc + PlayerToPrimary.GetClampedToMaxSize(MaxPrimaryFramingDistance);
 	const FVector SingleFocus = FMath::Lerp(PlayerLoc, ClampedPrimaryLoc, LockCameraFocusWeight);
 
@@ -501,6 +799,10 @@ void UCameraDirectorComponent::UpdateFreeCameraLockOn(float DeltaTime, APlayerCo
 	const FVector FocusPoint = FMath::Lerp(SingleFocus, MultiFocus, MultiTargetBlend);
 	FVector DesiredTargetOffset = FocusPoint - PlayerLoc;
 	{
+		// Scale pivot shift down when confined indoors so boom stays anchored near player center
+		const float IndoorPivotScale = FMath::Lerp(MinIndoorTargetOffsetScale, 1.0f, SmoothedSpaceAlpha);
+		DesiredTargetOffset *= IndoorPivotScale;
+
 		const FVector2D OffsetXY = FVector2D(DesiredTargetOffset.X, DesiredTargetOffset.Y)
 			.GetClampedToMaxSize(MaxFramingTargetOffset);
 		DesiredTargetOffset = FVector(
@@ -509,43 +811,19 @@ void UCameraDirectorComponent::UpdateFreeCameraLockOn(float DeltaTime, APlayerCo
 			FMath::Clamp(DesiredTargetOffset.Z, -MaxFramingTargetOffsetZ, MaxFramingTargetOffsetZ));
 	}
 
-	// Prevent shifting the SpringArm pivot into walls/pillars
-	const bool bHasSpringArm = EnsureSpringArmCached(Pawn);
-	if (DesiredTargetOffset.SizeSquared() > 4.0f)
-	{
-		if (UWorld* World = GetWorld())
-		{
-			FHitResult PivotHit;
-			FCollisionQueryParams PivotParams(SCENE_QUERY_STAT(LockOnPivotSafety), false, Pawn);
-			PivotParams.AddIgnoredActor(Pawn);
-			if (AActor* TargetOwner = TargetComp->GetOwner())
-			{
-				PivotParams.AddIgnoredActor(TargetOwner);
-			}
+	// 6. Solve Pitch (decoupled from post-collision camera location + ceiling-aware flattening)
+	const float HorizontalFocusDist = FMath::Max(FVector::Dist2D(PlayerLoc, FocusPoint), 100.0f);
+	const float FocusElevationDeg = FMath::RadiansToDegrees(
+		FMath::Atan2(FocusPoint.Z - PlayerLoc.Z, HorizontalFocusDist));
 
-			const ECollisionChannel ProbeChan = bHasSpringArm
-				                                    ? CachedSpringArm->ProbeChannel.GetValue()
-				                                    : ECC_Camera;
-			if (World->LineTraceSingleByChannel(PivotHit, PlayerLoc, PlayerLoc + DesiredTargetOffset, ProbeChan,
-			                                    PivotParams))
-			{
-				const float SafeDist = FMath::Max(0.0f, PivotHit.Distance - 25.0f);
-				DesiredTargetOffset = DesiredTargetOffset.GetSafeNormal() * SafeDist;
-			}
-		}
-	}
-
-	// 5. Solve Pitch (slightly more top-down in close duels and multi-target brawls)
-	const FVector CamLoc = PC->PlayerCameraManager
-		                       ? PC->PlayerCameraManager->GetCameraLocation()
-		                       : PlayerLoc;
-	const FVector CamToFocus = (FocusPoint - CamLoc).GetSafeNormal();
-	float DesiredPitch = CamToFocus.IsNearlyZero() ? LockPitchMax : CamToFocus.Rotation().Pitch;
-
+	float DesiredPitch = BaseLockPitch + FMath::Clamp(FocusElevationDeg * 0.5f, -12.0f, 10.0f);
 	const float CloseAlpha = 1.0f - FMath::Clamp(PrimaryDist / 700.0f, 0.0f, 1.0f);
 	DesiredPitch -= (CloseAlpha * 6.0f);
-	DesiredPitch -= (MultiTargetBlend * MultiTargetExtraPitchDown);
-	DesiredPitch = FMath::Clamp(DesiredPitch, LockPitchMin, LockPitchMax);
+	DesiredPitch -= (MultiTargetBlend * MultiTargetExtraPitchDown * SmoothedSpaceAlpha);
+
+	const float EffectivePitchMin = FMath::Clamp(SmoothedCeilingPitchLimit, LockPitchMin, IndoorCeilingFlatPitchMax);
+	const float EffectivePitchMax = FMath::Max(LockPitchMax, EffectivePitchMin);
+	DesiredPitch = FMath::Clamp(DesiredPitch, EffectivePitchMin, EffectivePitchMax);
 
 	const FRotator DesiredControlRot(DesiredPitch, DesiredYaw, 0.0f);
 	const FRotator NewControlRot = FMath::RInterpTo(
@@ -555,15 +833,22 @@ void UCameraDirectorComponent::UpdateFreeCameraLockOn(float DeltaTime, APlayerCo
 		LockCameraRotInterpSpeed);
 	PC->SetControlRotation(NewControlRot);
 
-	// 6. Solve FOV-Driven Bounded Arm Length, TargetOffset & SocketOffset
+	// 7. Solve FOV-Driven Bounded Arm Length, Sphere-Swept Pivot Safety, & Indoor FOV Compensation
 	if (bHasSpringArm)
 	{
+		// Enforce frustum-safe ProbeSize during lock-on to stop near-clip edges slicing through walls
+		const float ActiveProbeSize = bEnforceSafeLockOnProbeSize
+			                              ? FMath::Max(BaseProbeSize, MinLockOnProbeSize)
+			                              : BaseProbeSize;
+		CachedSpringArm->ProbeSize = ActiveProbeSize;
+
 		const float RadiusScale = TargetComp->GetFramingRadiusScale();
 		const float MinLockArm = BaseTargetArmLength + (LockExtraArmLength * RadiusScale);
 		const float MaxLockArm = FMath::Min(
 			BaseTargetArmLength + (MaxLockExtraArmLength * FMath::Max(1.0f, RadiusScale)),
 			AbsoluteMaxLockArmLength);
 
+		// Account for live FOV (including any active indoor FOV compensation)
 		const float HFOV = PC->PlayerCameraManager ? PC->PlayerCameraManager->GetFOVAngle() : 90.0f;
 		float AspectRatio = 16.0f / 9.0f;
 		int32 ViewX = 0, ViewY = 0;
@@ -606,51 +891,138 @@ void UCameraDirectorComponent::UpdateFreeCameraLockOn(float DeltaTime, APlayerCo
 			RequiredArm = FMath::Max(RequiredArm, FMath::Lerp(MinLockArm, SecArm, Sec.Weight));
 		}
 
-		const float DesiredArmLength = FMath::Clamp(RequiredArm, MinLockArm, MaxLockArm);
+		const float UnconstrainedArmLength = FMath::Clamp(RequiredArm, MinLockArm, MaxLockArm);
+		LastUnconstrainedArmLength = UnconstrainedArmLength;
 
-		// Final guard: keep boom pivot within 42% of arm length so the player can never fall behind the camera
-		const float MaxSafePivotOffset = DesiredArmLength * 0.42f;
+		// Mirror lateral shoulder offset with smoothed duel side & collapse it when confined by walls
+		FVector EffectiveAdditionalSocket = LockAdditionalSocketOffset;
+		EffectiveAdditionalSocket.Y *= (-SmoothedDuelSideSign)
+			* (1.0f - (MultiTargetBlend * 0.7f))
+			* SmoothedSpaceAlpha;
+		const FVector DesiredSocketOffset = BaseSocketOffset + EffectiveAdditionalSocket;
+
+		// Guard boom pivot against walls using a sphere sweep from the SpringArm's TRUE world origin
+		const FVector SpringArmCompLoc = CachedSpringArm->GetComponentLocation();
+		const float MaxSafePivotOffset = UnconstrainedArmLength * 0.42f;
 		if (DesiredTargetOffset.SizeSquared() > FMath::Square(MaxSafePivotOffset))
 		{
 			DesiredTargetOffset = DesiredTargetOffset.GetSafeNormal() * MaxSafePivotOffset;
 		}
 
-		// Mirror lateral shoulder offset with DuelSideSign and soften it during centered multi-target framing
-		FVector EffectiveAdditionalSocket = LockAdditionalSocketOffset;
-		EffectiveAdditionalSocket.Y *= (-DuelSideSign) * (1.0f - (MultiTargetBlend * 0.7f));
-		const FVector DesiredSocketOffset = BaseSocketOffset + EffectiveAdditionalSocket;
-		const FVector FinalTargetOffset = BaseTargetOffset + DesiredTargetOffset;
+		FVector FinalTargetOffset = BaseTargetOffset + DesiredTargetOffset;
+		bool bPivotBlocked = false;
+		float SafePivotMaxDist = FinalTargetOffset.Size();
 
-		CachedSpringArm->TargetArmLength = FMath::FInterpTo(
-			CachedSpringArm->TargetArmLength,
-			DesiredArmLength,
-			DeltaTime,
-			LockSpringArmInterpSpeed);
+		UWorld* World = GetWorld();
+		FCollisionQueryParams SweepParams;
+		BuildIndoorProbeQueryParams(Pawn, TargetComp, SweepParams);
+		const ECollisionChannel ProbeChan = CachedSpringArm->ProbeChannel.GetValue();
 
-		CachedSpringArm->TargetOffset = FMath::VInterpTo(
-			CachedSpringArm->TargetOffset,
-			FinalTargetOffset,
-			DeltaTime,
-			LockSpringArmInterpSpeed);
+		if (World && FinalTargetOffset.SizeSquared() > 4.0f)
+		{
+			FHitResult PivotHit;
+			const float PivotSafetyRadius = ActiveProbeSize + 6.0f;
+			if (World->SweepSingleByChannel(
+				PivotHit,
+				SpringArmCompLoc,
+				SpringArmCompLoc + FinalTargetOffset,
+				FQuat::Identity,
+				ProbeChan,
+				FCollisionShape::MakeSphere(PivotSafetyRadius),
+				SweepParams))
+			{
+				bPivotBlocked = true;
+				SafePivotMaxDist = PivotHit.bStartPenetrating ? 0.0f : FMath::Max(0.0f, PivotHit.Distance - 6.0f);
+				FinalTargetOffset = FinalTargetOffset.GetSafeNormal() * SafePivotMaxDist;
+			}
+		}
+
+		// Interpolate TargetOffset faster inward than outward, and hard-clamp if blocked so ArmOrigin never enters walls
+		const bool bPivotShrinking = FinalTargetOffset.SizeSquared() < CachedSpringArm->TargetOffset.SizeSquared();
+		const float PivotInterpSpeed = bPivotShrinking ? IndoorArmPullInSpeed : LockSpringArmInterpSpeed;
+		FVector NextTargetOffset = FMath::VInterpTo(
+			CachedSpringArm->TargetOffset, FinalTargetOffset, DeltaTime, PivotInterpSpeed);
+		if (bPivotBlocked && NextTargetOffset.SizeSquared() > FMath::Square(SafePivotMaxDist))
+		{
+			NextTargetOffset = FinalTargetOffset;
+		}
+		CachedSpringArm->TargetOffset = NextTargetOffset;
 
 		CachedSpringArm->SocketOffset = FMath::VInterpTo(
-			CachedSpringArm->SocketOffset,
-			DesiredSocketOffset,
-			DeltaTime,
-			LockSpringArmInterpSpeed);
+			CachedSpringArm->SocketOffset, DesiredSocketOffset, DeltaTime, LockSpringArmInterpSpeed);
 
-		if (bDebugDrawLockFraming)
+		// Active-Ray Room Depth Sweep (matches USpringArmComponent::UpdateDesiredArmLocation geometry)
+		float AvailableArmDist = UnconstrainedArmLength;
+		if (World)
 		{
-			if (UWorld* World = GetWorld())
+			const FVector FinalArmOrigin = SpringArmCompLoc + NextTargetOffset;
+			const FRotationMatrix LiveCamMat(NewControlRot);
+			const FVector UnclampedCamLoc = FinalArmOrigin
+				- (LiveCamMat.GetUnitAxis(EAxis::X) * UnconstrainedArmLength)
+				+ LiveCamMat.TransformVector(CachedSpringArm->SocketOffset);
+
+			FHitResult ArmHit;
+			if (World->SweepSingleByChannel(
+				ArmHit,
+				FinalArmOrigin,
+				UnclampedCamLoc,
+				FQuat::Identity,
+				ProbeChan,
+				FCollisionShape::MakeSphere(ActiveProbeSize + 4.0f),
+				SweepParams))
 			{
-				DrawDebugSphere(World, PlayerLoc + DesiredTargetOffset, 18.0f, 10, FColor::Cyan, false, -1.0f, 0, 2.0f);
-				DrawDebugCircle(World, Pawn->GetActorLocation(), MultiTargetSearchRadius, 32, FColor::Yellow, false,
-				                -1.0f, 0, 1.5f, FVector(1, 0, 0), FVector(0, 1, 0), false);
-				for (const FActiveSecondary& Sec : ActiveSecondaries)
+				if (ArmHit.bStartPenetrating)
 				{
-					DrawDebugLine(World, PlayerLoc + DesiredTargetOffset, Sec.Location, FColor::Green, false, -1.0f, 0,
-					              1.5f);
+					AvailableArmDist = MinIndoorArmLength;
 				}
+				else
+				{
+					const float HitArm = (UnconstrainedArmLength * FMath::Clamp(ArmHit.Time, 0.0f, 1.0f))
+						- IndoorWallClearanceBuffer;
+					AvailableArmDist = FMath::Max(MinIndoorArmLength, HitArm);
+				}
+			}
+		}
+
+		const float BoundedArmLength = FMath::Clamp(AvailableArmDist, MinIndoorArmLength, UnconstrainedArmLength);
+
+		// Derive SpaceAlpha [0 = tight room/wall contact, 1 = full unobstructed framing]
+		const float TargetSpaceAlpha = FMath::Clamp(
+			(AvailableArmDist - MinIndoorArmLength) / FMath::Max(UnconstrainedArmLength - MinIndoorArmLength, 1.0f),
+			0.0f,
+			1.0f);
+		const float SpaceInterpSpeed = (TargetSpaceAlpha < SmoothedSpaceAlpha) ? 10.0f : 3.5f;
+		SmoothedSpaceAlpha = FMath::FInterpTo(SmoothedSpaceAlpha, TargetSpaceAlpha, DeltaTime, SpaceInterpSpeed);
+
+		// Asymmetrical arm interpolation: fast pull-in on wall approach, gentle ease-out past doorways
+		const float ArmInterpSpeed = (BoundedArmLength < CachedSpringArm->TargetArmLength)
+			                             ? IndoorArmPullInSpeed
+			                             : FMath::Min(LockSpringArmInterpSpeed, IndoorArmRecoverSpeed);
+		CachedSpringArm->TargetArmLength = FMath::FInterpTo(
+			CachedSpringArm->TargetArmLength, BoundedArmLength, DeltaTime, ArmInterpSpeed);
+
+		// Trade lost indoor pullback distance for subtle additive FOV so enemies remain readable in frame
+		if (MaxIndoorFOVCompensation > KINDA_SMALL_NUMBER)
+		{
+			if (ULockOnCameraFOVModifier* FOVMod = EnsureFOVModifier(PC))
+			{
+				const float ArmDeficit = FMath::Max(0.0f, UnconstrainedArmLength - BoundedArmLength);
+				const float DeficitAlpha = FMath::Clamp(
+					ArmDeficit / FMath::Max(MaxLockExtraArmLength, 150.0f), 0.0f, 1.0f);
+				const float DesiredFOVOffset = DeficitAlpha * MaxIndoorFOVCompensation;
+				FOVMod->SetTargetFOVOffset(DesiredFOVOffset, 5.5f);
+			}
+		}
+
+		if (bDebugDrawLockFraming && World)
+		{
+			DrawDebugSphere(World, SpringArmCompLoc + NextTargetOffset, 18.0f, 10, FColor::Cyan, false, -1.0f, 0, 2.0f);
+			DrawDebugCircle(World, Pawn->GetActorLocation(), MultiTargetSearchRadius, 32, FColor::Yellow, false,
+			                -1.0f, 0, 1.5f, FVector(1, 0, 0), FVector(0, 1, 0), false);
+			for (const FActiveSecondary& Sec : ActiveSecondaries)
+			{
+				DrawDebugLine(World, SpringArmCompLoc + NextTargetOffset, Sec.Location, FColor::Green, false, -1.0f, 0,
+				              1.5f);
 			}
 		}
 	}
@@ -692,6 +1064,7 @@ void UCameraDirectorComponent::RestoreSpringArmToBase(float DeltaTime, APawn* Pa
 		CachedSpringArm->TargetArmLength = BaseTargetArmLength;
 		CachedSpringArm->SocketOffset = BaseSocketOffset;
 		CachedSpringArm->TargetOffset = BaseTargetOffset;
+		CachedSpringArm->ProbeSize = BaseProbeSize;
 		bSpringArmNeedsRestore = false;
 		UpdateTickState();
 	}
@@ -736,7 +1109,7 @@ void UCameraDirectorComponent::EvaluateStack(const ACameraZoneActor* ExitingZone
 	{
 		return;
 	}
-	
+
 	APlayerController* PC = Cast<APlayerController>(GetOwner());
 	if (!PC)
 	{
@@ -762,6 +1135,8 @@ void UCameraDirectorComponent::EvaluateStack(const ACameraZoneActor* ExitingZone
 	if (NextZone)
 	{
 		bCenterSnapActive = false;
+		// Ease out indoor FOV boost when transitioning into an authored fixed camera zone
+		ResetIndoorAdaptation(/*bImmediate=*/ false);
 		NextZone->NotifyActivated(PC->GetPawn());
 		PC->SetViewTarget(NextZone, NextZone->BlendIn.ToTransitionParams());
 	}
@@ -785,7 +1160,6 @@ void UCameraDirectorComponent::EvaluateStack(const ACameraZoneActor* ExitingZone
 	UpdateTickState();
 }
 
-
 void UCameraDirectorComponent::RequestCameraCenterSnap()
 {
 	if (IsInFixedCameraZone() || ActiveLockTarget.IsValid())
@@ -805,7 +1179,6 @@ void UCameraDirectorComponent::NotifyManualLookInput()
 		UpdateTickState();
 	}
 }
-
 
 void UCameraDirectorComponent::UpdateTickState()
 {
@@ -834,7 +1207,7 @@ void UCameraDirectorComponent::TickComponent(
 		UpdateVoidWatchCamera(DeltaTime, Pawn);
 		return;
 	}
-	
+
 	if (!IsInFixedCameraZone())
 	{
 		if (ActiveLockTarget.IsValid())
@@ -855,7 +1228,6 @@ void UCameraDirectorComponent::TickComponent(
 	}
 }
 
-
 void UCameraDirectorComponent::UpdateCameraCenterSnap(float DeltaTime, APlayerController* PC, APawn* Pawn)
 {
 	const FRotator CurrentRot = PC->GetControlRotation();
@@ -871,7 +1243,6 @@ void UCameraDirectorComponent::UpdateCameraCenterSnap(float DeltaTime, APlayerCo
 		UpdateTickState();
 	}
 }
-
 
 void UCameraDirectorComponent::NotifyMoveInputReleased()
 {
