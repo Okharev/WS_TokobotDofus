@@ -4,6 +4,7 @@
 #include "HeartHealthComponent.h"
 #include "AIController.h"
 #include "Animation/AnimInstance.h"
+#include "Animation/AnimMontage.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SphereComponent.h"
@@ -16,8 +17,6 @@
 // ============================================================================
 // LIFECYCLE & COMPONENT SETUP
 // ============================================================================
-
-class UHitFeedbackSubsystem;
 
 void ABirdEnemyCharacter::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
@@ -169,7 +168,7 @@ void ABirdEnemyCharacter::UpdateHoverAndAnimTelemetry(float DeltaTime)
 
 	BirdMesh->SetRelativeLocation(FVector(ShakeOffset.X, ShakeOffset.Y, RelativeZ + ShakeOffset.Z));
 
-	// Update thread-safe animation telemetry struct read by the AnimBP (BlendSpaces & Banking).
+	// Update animation telemetry struct read by UBirdAnimInstance (Idle/Chase state machine & Banking).
 	const float GroundSpeed = GetVelocity().Size2D();
 	const float SafeMaxSpeed = FMath::Max(Tuning.ChaseSpeed, 1.f);
 
@@ -228,12 +227,12 @@ void ABirdEnemyCharacter::UpdateHoverAndAnimTelemetry(float DeltaTime)
 		DrawDebugString(
 			World,
 			BirdMesh->GetComponentLocation() + FVector(0.f, 0.f, 45.f),
-			FString::Printf(TEXT("Hearts: %d/%d | Stagger:%d | CapsuleZ:%.0f | HurtboxZ:%.0f"),
+			FString::Printf(TEXT("Hearts: %d/%d | Stagger:%d | Attack:%s | Speed:%.0f"),
 			                CurHearts,
 			                MaxH,
 			                bStaggered ? 1 : 0,
-			                GetActorLocation().Z,
-			                HurtboxSphere ? HurtboxSphere->GetComponentLocation().Z : 0.f),
+			                *GetNameSafe(ActiveAttackMontage.Get()),
+			                GroundSpeed),
 			nullptr,
 			FColor::White,
 			0.0f,
@@ -277,21 +276,49 @@ void ABirdEnemyCharacter::SetAIState(EBirdAIState NewState)
 	BP_OnAIStateChanged(OldState, NewState);
 }
 
-
 // ============================================================================
 // OFFENSIVE ATTACK MONTAGE & HITBOX SWEEP (Driven by StateTree & AnimNotifyState)
 // ============================================================================
 
+UAnimMontage* ABirdEnemyCharacter::SelectRandomAttackMontage()
+{
+	// Collect valid indices so empty/null slots added by designers in BP never crash or fail randomly.
+	TArray<int32, TInlineAllocator<8>> ValidIndices;
+	for (int32 i = 0; i < Tuning.AttackMontages.Num(); ++i)
+	{
+		if (IsValid(Tuning.AttackMontages[i]))
+		{
+			ValidIndices.Add(i);
+		}
+	}
+
+	if (ValidIndices.Num() > 0)
+	{
+		// Optional anti-repeat filter when more than 1 montage is configured.
+		if (Tuning.bAvoidConsecutiveRepeatAttack && ValidIndices.Num() > 1)
+		{
+			ValidIndices.RemoveSingleSwap(LastAttackMontageIndex);
+		}
+
+		const int32 ChosenIndex = ValidIndices[FMath::RandRange(0, ValidIndices.Num() - 1)];
+		LastAttackMontageIndex = ChosenIndex;
+		return Tuning.AttackMontages[ChosenIndex];
+	}
+
+	// Legacy single-montage fallback so existing BP configurations continue to work.
+	return Tuning.AttackMontage;
+}
+
 bool ABirdEnemyCharacter::StartAttack(AActor* TargetActor)
 {
-	// Refuse to start attacks while staggered or dead.
-	if (HealthComp && (!HealthComp->IsAlive() || HealthComp->IsStaggered()))
+	// Refuse to start attacks while staggered, dead, or already mid-swing.
+	if (AnimState.bIsAttacking || (HealthComp && (!HealthComp->IsAlive() || HealthComp->IsStaggered())))
 	{
 		return false;
 	}
 
-	// Path A: Montage-driven attack (uses UANS_BirdAttackHitbox NotifyState).
-	if (Tuning.AttackMontage)
+	// Path A: Randomly selected Montage-driven attack (Attack1 / Attack2 with UANS_BirdAttackHitbox).
+	if (UAnimMontage* ChosenMontage = SelectRandomAttackMontage())
 	{
 		UAnimInstance* AnimInstance = GetMesh() ? GetMesh()->GetAnimInstance() : nullptr;
 		if (!AnimInstance)
@@ -299,23 +326,24 @@ bool ABirdEnemyCharacter::StartAttack(AActor* TargetActor)
 			return false;
 		}
 
-		const float Duration = AnimInstance->Montage_Play(Tuning.AttackMontage);
+		const float Duration = AnimInstance->Montage_Play(ChosenMontage);
 		if (Duration <= 0.f)
 		{
 			return false;
 		}
 
+		ActiveAttackMontage = ChosenMontage;
 		AnimState.bIsAttacking = true;
 
 		FOnMontageEnded EndDelegate;
 		EndDelegate.BindUObject(this, &ABirdEnemyCharacter::HandleAttackMontageEnded);
-		AnimInstance->Montage_SetEndDelegate(EndDelegate, Tuning.AttackMontage);
+		AnimInstance->Montage_SetEndDelegate(EndDelegate, ChosenMontage);
 
 		OnAttackStarted.Broadcast(TargetActor);
 		return true;
 	}
 
-	// Path B: Timer-driven fallback when prototyping without an AnimMontage.
+	// Path B: Timer-driven fallback when prototyping without any AnimMontage assigned.
 	StartFallbackAttack();
 	OnAttackStarted.Broadcast(TargetActor);
 	return true;
@@ -327,13 +355,18 @@ void ABirdEnemyCharacter::CancelAttack()
 	EndAttackHitWindow();
 	AnimState.bIsAttacking = false;
 
-	if (UAnimInstance* AnimInstance = GetMesh() ? GetMesh()->GetAnimInstance() : nullptr)
+	if (UAnimMontage* PlayingMontage = ActiveAttackMontage.Get())
 	{
-		if (Tuning.AttackMontage && AnimInstance->Montage_IsPlaying(Tuning.AttackMontage))
+		if (UAnimInstance* AnimInstance = GetMesh() ? GetMesh()->GetAnimInstance() : nullptr)
 		{
-			AnimInstance->Montage_Stop(0.15f, Tuning.AttackMontage);
+			if (AnimInstance->Montage_IsPlaying(PlayingMontage))
+			{
+				AnimInstance->Montage_Stop(0.15f, PlayingMontage);
+			}
 		}
 	}
+
+	ActiveAttackMontage.Reset();
 }
 
 void ABirdEnemyCharacter::StartFallbackAttack()
@@ -349,7 +382,6 @@ void ABirdEnemyCharacter::StartFallbackAttack()
 
 	if (Tuning.bDrawDebugTraces && AttackOrigin)
 	{
-		// Cyan sphere telegraphs the wind-up before the strike fires
 		DrawDebugSphere(World, AttackOrigin->GetComponentLocation(), 18.f, 8, FColor::Cyan, false,
 		                Tuning.FallbackWindupDuration, 0, 1.5f);
 	}
@@ -379,7 +411,6 @@ void ABirdEnemyCharacter::HandleFallbackStrikeBegin()
 	BeginAttackHitWindow(1.0f);
 	PerformAttackHitTrace(); // Immediate frame-0 sweep
 
-	// Poll at ~33Hz during the brief active window to mirror AnimNotifyState::NotifyTick
 	World->GetTimerManager().SetTimer(
 		FallbackStrikeTickTimerHandle,
 		this,
@@ -420,11 +451,15 @@ void ABirdEnemyCharacter::ClearFallbackAttackTimers()
 
 void ABirdEnemyCharacter::HandleAttackMontageEnded(UAnimMontage* Montage, bool bInterrupted)
 {
-	if (Montage == Tuning.AttackMontage)
+	// Guard against stale callbacks from a previously interrupted montage clearing a newly started attack.
+	if (Montage != ActiveAttackMontage.Get())
 	{
-		EndAttackHitWindow();
-		AnimState.bIsAttacking = false;
+		return;
 	}
+
+	ActiveAttackMontage.Reset();
+	EndAttackHitWindow();
+	AnimState.bIsAttacking = false; // Signals FBirdAttackTask::Tick to begin AttackCooldown
 }
 
 void ABirdEnemyCharacter::BeginAttackHitWindow(float InDamageMultiplier)
@@ -490,7 +525,6 @@ void ABirdEnemyCharacter::PerformAttackHitTrace()
 
 		HitActorsThisSwing.Add(HitActor);
 
-		// Compute knockback pushing the player away from the bird
 		FVector KnockDir = (HitActor->GetActorLocation() - GetActorLocation()).GetSafeNormal2D();
 		if (KnockDir.IsNearlyZero())
 		{
@@ -553,7 +587,6 @@ void ABirdEnemyCharacter::PerformAttackHitTrace()
 			}
 		}
 
-		// Keep standard UE5 Event AnyDamage working alongside UHeartHealthComponent
 		const float FinalDamage = bHandledByHealthComp
 			                          ? static_cast<float>(Payload.HeartDamage)
 			                          : (Tuning.BaseDamage * ActiveDamageMultiplier);
@@ -592,7 +625,6 @@ void ABirdEnemyCharacter::HandleStaggerChanged(bool bIsStaggered)
 {
 	if (bIsStaggered)
 	{
-		// Immediately interrupt any active swoop/peck animation so knockback feels authoritative.
 		CancelAttack();
 
 		if (UCharacterMovementComponent* MoveComp = GetCharacterMovement())
@@ -605,7 +637,7 @@ void ABirdEnemyCharacter::HandleStaggerChanged(bool bIsStaggered)
 void ABirdEnemyCharacter::HandleDeath(const FCombatHitPayload& KillingHit)
 {
 	CancelAttack();
-	SetActorTickEnabled(false); // Stop hover & bob updates; HealthComp still ticks its hit-flash decay independently.
+	SetActorTickEnabled(false);
 
 	if (AAIController* AICon = Cast<AAIController>(GetController()))
 	{
@@ -613,7 +645,6 @@ void ABirdEnemyCharacter::HandleDeath(const FCombatHitPayload& KillingHit)
 		AICon->UnPossess();
 	}
 
-	// Disable navigation and hurtbox collisions so the dying bird never blocks movement or re-triggers sweeps.
 	if (UCapsuleComponent* Capsule = GetCapsuleComponent())
 	{
 		Capsule->SetCollisionEnabled(ECollisionEnabled::NoCollision);
@@ -623,7 +654,6 @@ void ABirdEnemyCharacter::HandleDeath(const FCombatHitPayload& KillingHit)
 		HurtboxSphere->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 	}
 
-	// Drop the hovering bird with a ragdoll knockback impulse and auto-cleanup.
 	if (USkeletalMeshComponent* BirdMesh = GetMesh())
 	{
 		BirdMesh->SetCollisionProfileName(TEXT("Ragdoll"));

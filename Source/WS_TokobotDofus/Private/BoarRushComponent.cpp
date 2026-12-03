@@ -295,6 +295,12 @@ void UBoarRushComponent::SweepRushHitbox()
 		// Priority 2: Standard rush impact (damage + knockback)
 		HitActorsThisRush.Add(HitActor);
 		ApplyRushHitToTarget(HitActor, Hit);
+
+		if (Tuning->bStopRushOnPlayerHit && Phase == ERushPhase::Rushing)
+		{
+			StopRushInternal(true);
+			return;
+		}
 	}
 }
 

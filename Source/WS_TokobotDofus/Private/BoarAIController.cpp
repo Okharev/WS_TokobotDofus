@@ -46,6 +46,11 @@ void ABoarAIController::OnPossess(APawn* InPawn)
 
 void ABoarAIController::OnUnPossess()
 {
+	if (StateTreeAIComp && StateTreeAIComp->IsRunning())
+	{
+		StateTreeAIComp->StopLogic(TEXT("UnPossessed"));
+	}
+
 	if (APawn* InPawn = GetPawn())
 	{
 		UnbindPawnDamageEvents(InPawn);

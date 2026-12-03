@@ -3,6 +3,8 @@
 #include "BoarAIController.h"
 #include "BoarRushComponent.h"
 #include "AIController.h"
+#include "Animation/AnimInstance.h"
+#include "Animation/AnimMontage.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "DrawDebugHelpers.h"
@@ -98,17 +100,28 @@ void ABoarEnemyCharacter::Tick(float DeltaTime)
 
 void ABoarEnemyCharacter::UpdateAnimTelemetry()
 {
+	if (AnimState.bIsDead)
+	{
+		return;
+	}
+
 	const float GroundSpeed = GetVelocity().Size2D();
 	const float SafeMaxSpeed = FMath::Max(Tuning.RushSpeed, 1.f);
+	const float SafePatrolSpeed = FMath::Max(Tuning.PatrolSpeed, 1.f);
 
 	AnimState.GroundSpeed = GroundSpeed;
 	AnimState.NormalizedSpeed = FMath::Clamp(GroundSpeed / SafeMaxSpeed, 0.f, 1.f);
+	AnimState.WalkPlayRate = (GroundSpeed > 10.f)
+		                         ? FMath::Clamp(GroundSpeed / SafePatrolSpeed, 0.5f, 2.0f)
+		                         : 1.f;
+
 	AnimState.ChargeUpAlpha = RushComp ? RushComp->GetChargeUpAlpha() : 0.f;
 	AnimState.bIsChargingUp = RushComp ? RushComp->IsChargingUp() : false;
 	AnimState.bIsRushing = RushComp ? RushComp->IsRushing() : false;
 	AnimState.bIsStunnedVulnerable = RushComp ? RushComp->IsStunnedVulnerable() : false;
 	AnimState.bIsArmoredStunned = RushComp ? RushComp->IsArmoredStunned() : false;
-	
+	AnimState.bIsStunned = AnimState.bIsStunnedVulnerable || AnimState.bIsArmoredStunned;
+
 	if (Tuning.bDrawDebugTraces && GetWorld())
 	{
 		const int32 CurHearts = HealthComp ? HealthComp->GetCurrentHearts() : -1;
@@ -121,7 +134,7 @@ void ABoarEnemyCharacter::UpdateAnimTelemetry()
 			GetActorLocation() + FVector(0.f, 0.f, 95.f),
 			FString::Printf(TEXT("Boar [%s] | Hearts: %d/%d | Stunned: %d | Charge: %.0f%%"),
 			                *StateStr, CurHearts, MaxH,
-			                AnimState.bIsStunnedVulnerable ? 1 : 0,
+			                AnimState.bIsStunned ? 1 : 0,
 			                AnimState.ChargeUpAlpha * 100.f),
 			nullptr,
 			AnimState.bIsStunnedVulnerable ? FColor::Cyan : FColor::White,
@@ -284,18 +297,32 @@ void ABoarEnemyCharacter::HandleRushClashed(AActor* ClashedActor)
 void ABoarEnemyCharacter::HandleStunVulnerabilityChanged(bool bIsStunned)
 {
 	AnimState.bIsStunnedVulnerable = bIsStunned;
+	AnimState.bIsStunned = AnimState.bIsStunnedVulnerable || AnimState.bIsArmoredStunned;
 	OnStunVulnerabilityChanged.Broadcast(bIsStunned);
 	BP_OnStunVulnerabilityChanged(bIsStunned);
 }
 
 void ABoarEnemyCharacter::HandleRushHitPlayer(AActor* HitActor, float DamageDealt)
 {
+	// Play the one-shot tusk-gore Attack montage over the State Machine (DefaultSlot)
+	if (Tuning.RushImpactAttackMontage)
+	{
+		if (USkeletalMeshComponent* BoarMesh = GetMesh())
+		{
+			if (UAnimInstance* AnimInst = BoarMesh->GetAnimInstance())
+			{
+				AnimInst->Montage_Play(Tuning.RushImpactAttackMontage);
+			}
+		}
+	}
+
 	BP_OnRushHitPlayer(HitActor, DamageDealt);
 }
 
 void ABoarEnemyCharacter::HandleArmoredStunChanged(bool bIsStunned)
 {
 	AnimState.bIsArmoredStunned = bIsStunned;
+	AnimState.bIsStunned = AnimState.bIsStunnedVulnerable || AnimState.bIsArmoredStunned;
 	OnArmoredStunChanged.Broadcast(bIsStunned);
 	BP_OnArmoredStunChanged(bIsStunned);
 }
@@ -314,6 +341,12 @@ void ABoarEnemyCharacter::HandleStaggerChanged(bool bIsStaggered)
 
 void ABoarEnemyCharacter::HandleDeath(const FCombatHitPayload& KillingHit)
 {
+	if (AnimState.bIsDead)
+	{
+		return;
+	}
+
+	// 1. Cancel active rush/stun timers
 	if (RushComp)
 	{
 		RushComp->CancelActiveAction();
@@ -321,7 +354,24 @@ void ABoarEnemyCharacter::HandleDeath(const FCombatHitPayload& KillingHit)
 		RushComp->EndArmoredStun();
 	}
 
-	SetActorTickEnabled(false);
+	// 2. Lock telemetry into Dead BEFORE disabling Actor tick so UBoarAnimInstance transitions cleanly
+	AnimState.bIsDead = true;
+	AnimState.GroundSpeed = 0.f;
+	AnimState.NormalizedSpeed = 0.f;
+	AnimState.ChargeUpAlpha = 0.f;
+	AnimState.bIsChargingUp = false;
+	AnimState.bIsRushing = false;
+	AnimState.bIsStunnedVulnerable = false;
+	AnimState.bIsArmoredStunned = false;
+	AnimState.bIsStunned = false;
+	SetAIState(EBoarAIState::Dead);
+
+	// 3. Halt locomotion and AI (UnPossess now stops StateTree logic cleanly)
+	if (UCharacterMovementComponent* MoveComp = GetCharacterMovement())
+	{
+		MoveComp->StopMovementImmediately();
+		MoveComp->DisableMovement();
+	}
 
 	if (AAIController* AICon = Cast<AAIController>(GetController()))
 	{
@@ -334,12 +384,26 @@ void ABoarEnemyCharacter::HandleDeath(const FCombatHitPayload& KillingHit)
 		Capsule->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 	}
 
+	// 4. Clear any playing montage (e.g., Attack) so it doesn't mask the State Machine's Dead state
 	if (USkeletalMeshComponent* BoarMesh = GetMesh())
 	{
-		BoarMesh->SetCollisionProfileName(TEXT("Ragdoll"));
-		BoarMesh->SetSimulatePhysics(true);
-		BoarMesh->AddImpulse(KillingHit.KnockbackVelocity * 1.15f, NAME_None, true);
+		if (UAnimInstance* AnimInst = BoarMesh->GetAnimInstance())
+		{
+			AnimInst->StopAllMontages(0.1f);
+		}
+
+		// Only ragdoll if explicitly opted in; default false lets the authored Death sequence play
+		if (Tuning.bRagdollOnDeath)
+		{
+			BoarMesh->SetCollisionProfileName(TEXT("Ragdoll"));
+			BoarMesh->SetSimulatePhysics(true);
+			BoarMesh->AddImpulse(KillingHit.KnockbackVelocity * 1.15f, NAME_None, true);
+		}
 	}
 
-	SetLifeSpan(3.5f);
+	// SkeletalMeshComponent continues ticking independently so the Death animation plays to completion
+	SetActorTickEnabled(false);
+	BP_OnDeath(KillingHit);
+
+	SetLifeSpan(Tuning.DeathLifeSpan);
 }

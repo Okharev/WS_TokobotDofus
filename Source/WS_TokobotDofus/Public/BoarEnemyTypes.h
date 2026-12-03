@@ -16,7 +16,9 @@ enum class EBoarAIState : uint8
 	ChargeUp UMETA(DisplayName = "Charge Up"),
 	Rushing UMETA(DisplayName = "Rushing"),
 	Recovering UMETA(DisplayName = "Recovering"),
-	StunnedVulnerable UMETA(DisplayName = "Stunned (Spin Vulnerable)")
+	StunnedVulnerable UMETA(DisplayName = "Stunned (Spin Vulnerable)"),
+	ArmoredStunned UMETA(DisplayName = "Stunned (Armored)"),
+	Dead UMETA(DisplayName = "Dead")
 };
 
 /** All designer-facing parameters for the Boar mob in one place. */
@@ -25,7 +27,7 @@ struct FBoarEnemyTuning
 {
 	GENERATED_BODY()
 
-	// --- Perception & Aggro (mirrors FBirdEnemyTuning) ---
+	// --- Perception & Aggro ---
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Perception", meta = (ClampMin = "100.0", Units = "cm"))
 	float DetectionRange = 1100.f;
 
@@ -63,6 +65,7 @@ struct FBoarEnemyTuning
 		meta = (ClampMin = "30.0", Units = "deg/s"))
 	float ChargeUpTurnRate = 240.f;
 
+	/** Optional override montage. Leave None to drive Charge Windup cleanly via ABP_BoarEnemy's ChargeUp state. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Combat|ChargeUp")
 	TObjectPtr<UAnimMontage> ChargeUpMontage = nullptr;
 
@@ -86,6 +89,14 @@ struct FBoarEnemyTuning
 	/** Cooldown / skid recovery pause after finishing a rush before starting the next ChargeUp. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Combat|Rush", meta = (ClampMin = "0.1", Units = "s"))
 	float PostRushRecoveryDuration = 0.9f;
+
+	/** One-shot Montage (created from Attack sequence) played on DefaultSlot when the rush impacts the player. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Combat|Rush")
+	TObjectPtr<UAnimMontage> RushImpactAttackMontage = nullptr;
+
+	/** If true, ends the rush immediately on player impact so the Attack montage plays into Recovering instead of gliding past. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Combat|Rush")
+	bool bStopRushOnPlayerHit = false;
 
 	/** Knockback, HitStop, heart damage, and camera shake when the Boar's rush hits the player. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Combat|BOTWFeedback")
@@ -131,6 +142,15 @@ struct FBoarEnemyTuning
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Combat|Vulnerability")
 	bool bEndStunOnSpinAttackHit = false;
 
+	// --- Death Playback ---
+	/** Keep false to play the authored Death animation sequence cleanly; enable only if you want instant physics ragdoll. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Combat|Death")
+	bool bRagdollOnDeath = false;
+
+	/** Seconds before the Boar actor is destroyed after dying (set >= Death animation length + linger time). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Combat|Death", meta = (ClampMin = "0.5", Units = "s"))
+	float DeathLifeSpan = 3.5f;
+
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Debug")
 	bool bDrawDebugTraces = false;
 };
@@ -143,13 +163,14 @@ struct FBoarAnimState
 
 	UPROPERTY(BlueprintReadOnly, Category = "Boar|Animation")
 	float GroundSpeed = 0.f;
-	
-	UPROPERTY(BlueprintReadOnly, Category = "Boar|Animation")
-	bool bIsArmoredStunned = false;
 
-	/** 0.0 (Idle) to 1.0 (Full Rush Speed). Useful for Locomotion BlendSpaces. */
+	/** 0.0 (Idle) to 1.0 (Full Rush Speed). */
 	UPROPERTY(BlueprintReadOnly, Category = "Boar|Animation")
 	float NormalizedSpeed = 0.f;
+
+	/** Stride play-rate multiplier relative to PatrolSpeed (clamped 0.5..2.0 when moving). */
+	UPROPERTY(BlueprintReadOnly, Category = "Boar|Animation")
+	float WalkPlayRate = 1.f;
 
 	/** 0.0 to 1.0 progress during ChargeUp for pawing intensity, lean, or emissive/dust ramp. */
 	UPROPERTY(BlueprintReadOnly, Category = "Boar|Animation")
@@ -166,6 +187,17 @@ struct FBoarAnimState
 
 	UPROPERTY(BlueprintReadOnly, Category = "Boar|Animation")
 	bool bIsStunnedVulnerable = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Boar|Animation")
+	bool bIsArmoredStunned = false;
+
+	/** True when either StunnedVulnerable or ArmoredStunned is active. */
+	UPROPERTY(BlueprintReadOnly, Category = "Boar|Animation")
+	bool bIsStunned = false;
+
+	/** Terminal death flag read by UBoarAnimInstance to enter the Dead state. */
+	UPROPERTY(BlueprintReadOnly, Category = "Boar|Animation")
+	bool bIsDead = false;
 
 	UPROPERTY(BlueprintReadOnly, Category = "Boar|Animation")
 	EBoarAIState CurrentAIState = EBoarAIState::Idle;
