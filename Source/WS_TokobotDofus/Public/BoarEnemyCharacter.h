@@ -12,16 +12,10 @@ class UBoarRushComponent;
 class USceneComponent;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FBoarAggroChangedSignature, bool, bIsAggroed, AActor*, TargetActor);
-
-DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FBoarAIStateChangedSignature, EBoarAIState, OldState, EBoarAIState,
-                                             NewState);
-
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FBoarAIStateChangedSignature, EBoarAIState, OldState, EBoarAIState, NewState);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FBoarClashedSignature, AActor*, ClashedActor);
-
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FBoarStunChangedSignature, bool, bIsStunnedVulnerable);
-
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FBoarHitDeflectedSignature, const FCombatHitPayload&, DeflectedPayload);
-
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FBoarArmoredStunChangedSignature, bool, bIsArmoredStunned);
 
 UCLASS(Blueprintable)
@@ -72,15 +66,15 @@ public:
 
 	UPROPERTY(BlueprintAssignable, Category = "Boar|Events")
 	FBoarHitDeflectedSignature OnHitDeflected;
-	
+
+	UPROPERTY(BlueprintAssignable, Category = "Boar|Events")
+	FBoarArmoredStunChangedSignature OnArmoredStunChanged;
+
 	UFUNCTION(BlueprintCallable, Category = "Boar|Combat")
 	void StunArmored(float Duration);
 
 	UFUNCTION(BlueprintCallable, Category = "Boar|Combat")
 	void ClearArmoredStun();
-	
-	UPROPERTY(BlueprintAssignable, Category = "Boar|Events")
-	FBoarArmoredStunChangedSignature OnArmoredStunChanged;
 
 	UFUNCTION(BlueprintPure, Category = "Boar|Combat")
 	bool IsArmoredStunned() const;
@@ -109,7 +103,11 @@ protected:
 
 	UFUNCTION(BlueprintImplementableEvent, Category = "Boar|Events", meta = (DisplayName = "On Armored Stun Changed"))
 	void BP_OnArmoredStunChanged(bool bIsArmoredStunned);
-	
+
+	/** Fires when the Boar dies and enters the Death animation (trigger SFX/VFX/dissolve here). */
+	UFUNCTION(BlueprintImplementableEvent, Category = "Boar|Events", meta = (DisplayName = "On Death"))
+	void BP_OnDeath(const FCombatHitPayload& KillingHit);
+
 	// --- Components ---
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Boar|Components")
 	TObjectPtr<UHeartHealthComponent> HealthComp;
@@ -143,7 +141,7 @@ private:
 
 	UFUNCTION()
 	void HandleRushHitPlayer(AActor* HitActor, float DamageDealt);
-	
+
 	UFUNCTION()
 	void HandleArmoredStunChanged(bool bIsStunned);
 

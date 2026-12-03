@@ -63,6 +63,9 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Bird|Animation")
 	const FBirdAnimState& GetAnimState() const { return AnimState; }
 
+	UFUNCTION(BlueprintPure, Category = "Bird|Animation")
+	UAnimMontage* GetActiveAttackMontage() const { return ActiveAttackMontage.Get(); }
+
 	UFUNCTION(BlueprintPure, Category = "Bird|Combat")
 	bool IsAttacking() const { return AnimState.bIsAttacking; }
 
@@ -73,8 +76,13 @@ public:
 	bool StartAttack(AActor* TargetActor);
 	void CancelAttack();
 
+	UFUNCTION(BlueprintCallable, Category = "Bird|Combat")
 	void BeginAttackHitWindow(float InDamageMultiplier = 1.f);
+
+	UFUNCTION(BlueprintCallable, Category = "Bird|Combat")
 	void PerformAttackHitTrace();
+
+	UFUNCTION(BlueprintCallable, Category = "Bird|Combat")
 	void EndAttackHitWindow();
 
 protected:
@@ -113,8 +121,10 @@ protected:
 
 private:
 	void UpdateHoverAndAnimTelemetry(float DeltaTime);
-	void HandleAttackMontageEnded(UAnimMontage* Montage, bool bInterrupted);
 
+	/** Selects a valid montage at random from Tuning.AttackMontages (falls back to legacy Tuning.AttackMontage). */
+	UAnimMontage* SelectRandomAttackMontage();
+	void HandleAttackMontageEnded(UAnimMontage* Montage, bool bInterrupted);
 
 	void StartFallbackAttack();
 	void HandleFallbackStrikeBegin();
@@ -125,6 +135,10 @@ private:
 	FTimerHandle FallbackWindupTimerHandle;
 	FTimerHandle FallbackStrikeTickTimerHandle;
 	FTimerHandle FallbackEndTimerHandle;
+
+	/** Tracks the specific randomly-selected attack montage currently playing so interrupts/ends match reliably. */
+	TWeakObjectPtr<UAnimMontage> ActiveAttackMontage;
+	int32 LastAttackMontageIndex = INDEX_NONE;
 
 	float SmoothedHoverWorldZ = 0.f;
 	float LastBobOffset = 0.f;

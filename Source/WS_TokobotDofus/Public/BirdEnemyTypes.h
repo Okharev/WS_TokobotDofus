@@ -104,6 +104,14 @@ struct FBirdEnemyTuning
 	/** Active hit-trace window (seconds) when AttackMontage is unassigned. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Combat|Fallback", meta = (ClampMin = "0.05", Units = "s"))
 	float FallbackActiveDuration = 0.15f;
+	
+	/** Pool of attack montages chosen randomly when StartAttack() fires (e.g., AM_Bird_Attack1, AM_Bird_Attack2). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Combat|Animation")
+	TArray<TObjectPtr<UAnimMontage>> AttackMontages;
+
+	/** Optional: prevent the exact same attack montage from playing twice in a row (only applies when 3+ montages exist, or forces alternation with 2). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Combat|Animation")
+	bool bAvoidConsecutiveRepeatAttack = false;
 };
 
 /** Thread-safe snapshot updated every tick for Animation Blueprints (BlendSpaces, Banking, State transitions). */

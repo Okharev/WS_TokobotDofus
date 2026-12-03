@@ -22,6 +22,7 @@ EStateTreeRunStatus FBoarArmoredStunnedTask::EnterState(
 		InstanceData.AIController->StopMovement();
 	}
 
+	InstanceData.BoarPawn->SetAIState(EBoarAIState::ArmoredStunned);
 	return EStateTreeRunStatus::Running;
 }
 
