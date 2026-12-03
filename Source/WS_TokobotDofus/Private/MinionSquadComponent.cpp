@@ -957,7 +957,6 @@ void UMinionStance_ChaosWhip::BindPooledChaosChains()
 
 	const FMinionWhipConfig& Cfg = Squad->WhipConfig;
 	PrevMinionLocations.SetNumUninitialized(MinionCount);
-	InitialMinionHeights.SetNumUninitialized(MinionCount);
 
 	for (int32 i = 0; i < MinionCount; ++i)
 	{
@@ -972,9 +971,7 @@ void UMinionStance_ChaosWhip::BindPooledChaosChains()
 		USphereComponent* HandSphere = Squad->HandAnchorSpheres[ArmIndex];
 		const FRotator OutwardArmRot = HandSphere ? HandSphere->GetComponentRotation() : OwnerActor->GetActorRotation();
 
-		const FVector CurrentPos = MinionActor->GetActorLocation();
-		InitialMinionHeights[i] = CurrentPos.Z;
-		PrevMinionLocations[i] = CurrentPos;
+		PrevMinionLocations[i] = MinionActor->GetActorLocation();
 
 		MinionActor->SetActorRotation(FRotator(0.0f, OutwardArmRot.Yaw, 0.0f));
 		MinionInterface->SetWhipModeEnabled(true);
@@ -1129,15 +1126,12 @@ void UMinionStance_ChaosWhip::TickStance(float DeltaTime)
 
 	const FMinionWhipConfig& Cfg = Squad->WhipConfig;
 
-	if (PrevMinionLocations.Num() != MinionCount || InitialMinionHeights.Num() != MinionCount)
+	if (PrevMinionLocations.Num() != MinionCount)
 	{
 		PrevMinionLocations.SetNumUninitialized(MinionCount);
-		InitialMinionHeights.SetNumUninitialized(MinionCount);
 		for (int32 i = 0; i < MinionCount; ++i)
 		{
-			const FVector Loc = Squad->StanceMinions[i]->GetActorLocation();
-			PrevMinionLocations[i] = Loc;
-			InitialMinionHeights[i] = Loc.Z;
+			PrevMinionLocations[i] = Squad->StanceMinions[i]->GetActorLocation();
 		}
 	}
 
@@ -1172,7 +1166,20 @@ void UMinionStance_ChaosWhip::TickStance(float DeltaTime)
 	Squad->UpdateHandAnchorTransforms(OrbitAngleYaw);
 
 	const FVector PlayerLocation = PlayerActor->GetActorLocation();
-	const float ReferenceHeightZ = PlayerLocation.Z;
+	const FVector PlayerVel = PlayerActor->GetVelocity();
+	const float WorldGravity = FMath::Abs(World->GetGravityZ());
+
+	const ACharacter* PlayerChar = Cast<ACharacter>(PlayerActor);
+	const bool bPlayerAirborne = PlayerChar && PlayerChar->GetCharacterMovement()
+		&& PlayerChar->GetCharacterMovement()->IsFalling();
+
+	const float EffectiveStiffness = bPlayerAirborne
+		                                 ? (Cfg.VerticalHeightStiffness * 0.45f)
+		                                 : Cfg.VerticalHeightStiffness;
+	const float EffectiveDamping = bPlayerAirborne
+		                               ? (Cfg.VerticalHeightDamping * 0.6f)
+		                               : Cfg.VerticalHeightDamping;
+	constexpr float MaxVerticalSpringAccel = 5000.0f;
 
 	FVector PrevDebugPos[2] = {
 		Squad->HandAnchorSpheres[0] ? Squad->HandAnchorSpheres[0]->GetComponentLocation() : PlayerLocation,
@@ -1184,38 +1191,57 @@ void UMinionStance_ChaosWhip::TickStance(float DeltaTime)
 		AActor* MinionActor = Squad->StanceMinions[i];
 		const int32 ArmIndex = Cfg.bDualArmWhip ? (i % 2) : 0;
 		const int32 LinkIndexInArm = Cfg.bDualArmWhip ? (i / 2) : i;
-		const FVector CurrentLoc = MinionActor->GetActorLocation();
+		const int32 ParentMinionIdx = Cfg.bDualArmWhip ? (i - 2) : (i - 1);
+		FVector CurrentLoc = MinionActor->GetActorLocation();
+
+		USphereComponent* HandSphere = Squad->HandAnchorSpheres[ArmIndex];
+		const float AnchorZ = HandSphere ? HandSphere->GetComponentLocation().Z : PlayerLocation.Z;
 
 		if (UPrimitiveComponent* MinionPrim = Cast<UPrimitiveComponent>(MinionActor->GetRootComponent()))
 		{
 			if (MinionPrim->IsSimulatingPhysics())
 			{
-				const FVector PhysicsVel = MinionPrim->GetPhysicsLinearVelocity();
+				const FVector ParentPos = (LinkIndexInArm == 0 || !Squad->StanceMinions.IsValidIndex(ParentMinionIdx))
+					                          ? (HandSphere ? HandSphere->GetComponentLocation() : PlayerLocation)
+					                          : Squad->StanceMinions[ParentMinionIdx]->GetActorLocation();
+				const float ExpectedSpacing = (LinkIndexInArm == 0) ? Cfg.StartOffsetFromArm : Cfg.LinkSpacing;
+				const float MaxStretchDist = (ExpectedSpacing + Cfg.LinearConstraintSlack) * 2.5f;
 
-				const float TargetZ = InitialMinionHeights.IsValidIndex(i) ? InitialMinionHeights[i] : ReferenceHeightZ;
-				const float HeightError = CurrentLoc.Z - TargetZ;
-				const float VerticalSpringAccel =
-					(-HeightError * Cfg.VerticalHeightStiffness) -
-					(PhysicsVel.Z * Cfg.VerticalHeightDamping) +
-					980.0f;
-
-				FVector TotalAccel(0.0f, 0.0f, VerticalSpringAccel);
-
-				if (bAnySpinActive)
+				if (FVector::DistSquared(CurrentLoc, ParentPos) > FMath::Square(MaxStretchDist))
 				{
-					const FVector RadialOut = (CurrentLoc - PlayerLocation).GetSafeNormal2D();
-					const FVector TangentDir = FVector::CrossProduct(FVector::UpVector, RadialOut) * DirectionSign;
-
-					TotalAccel += (TangentDir * Cfg.TornadoWhipForce) +
-						(RadialOut * (Cfg.TornadoWhipForce * 0.85f));
+					const FVector DirFromParent = (CurrentLoc - ParentPos).GetSafeNormal();
+					CurrentLoc = ParentPos + (DirFromParent * ExpectedSpacing);
+					MinionActor->SetActorLocation(CurrentLoc, false, nullptr, ETeleportType::TeleportPhysics);
+					MinionPrim->SetPhysicsLinearVelocity(PlayerVel);
 				}
-
-				MinionPrim->AddForce(TotalAccel, NAME_None, true);
-
-				const float Speed2D = PhysicsVel.Size2D();
-				if (bAnySpinActive)
+				else
 				{
-					Squad->PerformWhipHitSweep(MinionActor, LinkIndexInArm, PrevMinionLocations[i], CurrentLoc);
+					const FVector PhysicsVel = MinionPrim->GetPhysicsLinearVelocity();
+					const float HeightError = CurrentLoc.Z - AnchorZ;
+					const float RelVelZ = PhysicsVel.Z - PlayerVel.Z;
+
+					const float ClampedSpringAccel = FMath::Clamp(
+						(-HeightError * EffectiveStiffness) - (RelVelZ * EffectiveDamping),
+						-MaxVerticalSpringAccel,
+						MaxVerticalSpringAccel);
+
+					FVector TotalAccel(0.0f, 0.0f, ClampedSpringAccel + WorldGravity);
+
+					if (bAnySpinActive)
+					{
+						const FVector RadialOut = (CurrentLoc - PlayerLocation).GetSafeNormal2D();
+						const FVector TangentDir = FVector::CrossProduct(FVector::UpVector, RadialOut) * DirectionSign;
+
+						TotalAccel += (TangentDir * Cfg.TornadoWhipForce) +
+							(RadialOut * (Cfg.TornadoWhipForce * 0.85f));
+					}
+
+					MinionPrim->AddForce(TotalAccel, NAME_None, true);
+
+					if (bAnySpinActive)
+					{
+						Squad->PerformWhipHitSweep(MinionActor, LinkIndexInArm, PrevMinionLocations[i], CurrentLoc);
+					}
 				}
 			}
 		}
@@ -2167,6 +2193,7 @@ void UMinionSquadComponent::BeginPlay()
 			HandAnchorSpheres[ArmIdx] = AnchorSphere;
 		}
 	}
+	ResolveWhipHandComponents();
 	UpdateHandAnchorTransforms(0.0f);
 
 	const int32 PoolSize = FMath::Max(MaxMinions, 16);
@@ -2872,6 +2899,88 @@ void UMinionSquadComponent::OnPlayerRushActorHit(AActor* SelfActor, AActor* Othe
 	}
 }
 
+void UMinionSquadComponent::SetWhipHandComponents(USceneComponent* InRightHand, USceneComponent* InLeftHand)
+{
+	HandAnchorTargets[0] = InRightHand;
+	HandAnchorTargets[1] = InLeftHand;
+	UpdateHandAnchorTransforms(0.0f);
+}
+
+void UMinionSquadComponent::ResolveWhipHandComponents()
+{
+	AActor* OwnerActor = GetOwner();
+	if (!OwnerActor)
+	{
+		return;
+	}
+
+	TInlineComponentArray<USceneComponent*> SceneComps;
+	OwnerActor->GetComponents<USceneComponent>(SceneComps);
+
+	for (USceneComponent* Comp : SceneComps)
+	{
+		if (!IsValid(Comp))
+		{
+			continue;
+		}
+
+		const FName CompName = Comp->GetFName();
+		if (!HandAnchorTargets[0].IsValid() && CompName == WhipConfig.RightHandComponentName)
+		{
+			HandAnchorTargets[0] = Comp;
+		}
+		else if (!HandAnchorTargets[1].IsValid() && CompName == WhipConfig.LeftHandComponentName)
+		{
+			HandAnchorTargets[1] = Comp;
+		}
+	}
+}
+
+void UMinionSquadComponent::UpdateHandAnchorTransforms(float ExtraOrbitYaw)
+{
+	AActor* OwnerActor = GetOwner();
+	if (!OwnerActor)
+	{
+		return;
+	}
+
+	USceneComponent* OwnerRoot = OwnerActor->GetRootComponent();
+	const FTransform RootTransform = OwnerRoot ? OwnerRoot->GetComponentTransform() : OwnerActor->GetActorTransform();
+
+	auto ComputeLocalAnchorPos = [&](int32 ArmIdx, const FVector& FallbackOffset) -> FVector
+	{
+		if (USceneComponent* TargetHand = HandAnchorTargets[ArmIdx].Get())
+		{
+			return RootTransform.InverseTransformPosition(TargetHand->GetComponentLocation());
+		}
+		return FallbackOffset;
+	};
+
+	if (HandAnchorSpheres[0])
+	{
+		const FVector BaseRightLocal = ComputeLocalAnchorPos(0, WhipConfig.RightArmLocalOffset);
+		const FVector RightPos = BaseRightLocal.RotateAngleAxis(ExtraOrbitYaw, FVector::UpVector);
+		const FRotator RightRot(0.0f, WhipConfig.RightArmRestYawOffset + ExtraOrbitYaw, 0.0f);
+		HandAnchorSpheres[0]->SetRelativeLocationAndRotation(RightPos, RightRot);
+	}
+
+	if (HandAnchorSpheres[1])
+	{
+		const int32 SourceIdx = WhipConfig.bDualArmWhip ? 1 : 0;
+		const FVector FallbackOffset = WhipConfig.bDualArmWhip
+			                               ? WhipConfig.LeftArmLocalOffset
+			                               : WhipConfig.RightArmLocalOffset;
+		const float BaseLeftYaw = WhipConfig.bDualArmWhip
+			                          ? WhipConfig.LeftArmRestYawOffset
+			                          : WhipConfig.RightArmRestYawOffset;
+
+		const FVector BaseLeftLocal = ComputeLocalAnchorPos(SourceIdx, FallbackOffset);
+		const FVector LeftPos = BaseLeftLocal.RotateAngleAxis(ExtraOrbitYaw, FVector::UpVector);
+		const FRotator LeftRot(0.0f, BaseLeftYaw + ExtraOrbitYaw, 0.0f);
+		HandAnchorSpheres[1]->SetRelativeLocationAndRotation(LeftPos, LeftRot);
+	}
+}
+
 // ============================================================================
 // SHARED ROSTER & HELPER FUNCTIONS
 // ============================================================================
@@ -3397,30 +3506,6 @@ void UMinionSquadComponent::OnPlayerAvoidanceOverlap(
 				PlayerActor->GetVelocity(),
 				PlayerActor->GetActorRightVector());
 		}
-	}
-}
-
-void UMinionSquadComponent::UpdateHandAnchorTransforms(float ExtraOrbitYaw)
-{
-	if (HandAnchorSpheres[0])
-	{
-		const FVector RightPos = WhipConfig.RightArmLocalOffset.RotateAngleAxis(ExtraOrbitYaw, FVector::UpVector);
-		const FRotator RightRot(0.0f, WhipConfig.RightArmRestYawOffset + ExtraOrbitYaw, 0.0f);
-		HandAnchorSpheres[0]->SetRelativeLocationAndRotation(RightPos, RightRot);
-	}
-
-	if (HandAnchorSpheres[1])
-	{
-		const FVector BaseLeftOffset = WhipConfig.bDualArmWhip
-			                               ? WhipConfig.LeftArmLocalOffset
-			                               : WhipConfig.RightArmLocalOffset;
-		const float BaseLeftYaw = WhipConfig.bDualArmWhip
-			                          ? WhipConfig.LeftArmRestYawOffset
-			                          : WhipConfig.RightArmRestYawOffset;
-
-		const FVector LeftPos = BaseLeftOffset.RotateAngleAxis(ExtraOrbitYaw, FVector::UpVector);
-		const FRotator LeftRot(0.0f, BaseLeftYaw + ExtraOrbitYaw, 0.0f);
-		HandAnchorSpheres[1]->SetRelativeLocationAndRotation(LeftPos, LeftRot);
 	}
 }
 

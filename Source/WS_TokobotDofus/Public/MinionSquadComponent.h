@@ -48,6 +48,13 @@ struct FMinionWhipConfig
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mode")
 	bool bDualArmWhip = true;
+	
+	// Inside FMinionWhipConfig (under Category = "Anchors")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Anchors")
+	FName RightHandComponentName = TEXT("RightHand");
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Anchors")
+	FName LeftHandComponentName = TEXT("LeftHand");
 
 	/** If true, reachable minions walk on the NavMesh to their whip link positions before locking into Chaos chains. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "WalkInTransition")
@@ -368,10 +375,10 @@ private:
 	void UpdateWalkIntoWhipFormation(float DeltaTime);
 	void BindPooledChaosChains();
 	void ReleasePooledChaosChains();
+	
 
 	TArray<FVector, TInlineAllocator<16>> PrevMinionLocations;
-	TArray<float, TInlineAllocator<16>> InitialMinionHeights;
-
+	
 	bool bIsWalkingIntoWhip = false;
 	bool bPendingBurstSpinAfterWalkIn = false;
 	bool bPendingContinuousSpinAfterWalkIn = false;
@@ -542,6 +549,10 @@ public:
 
 	UPROPERTY(BlueprintAssignable, Category = "PikminSquad|Events")
 	FOnSquadStanceChangedSignature OnSquadStanceChanged;
+	
+	/** Explicitly binds owner hand SceneComponents as whip anchors (optional; BeginPlay auto-finds RightHand / LeftHand by name). */
+	UFUNCTION(BlueprintCallable, Category = "PikminSquad|WhipAttack")
+	void SetWhipHandComponents(USceneComponent* InRightHand, USceneComponent* InLeftHand);
 
 	/** Resolves the safest walkable NavMesh landing point below/near a high or recessed interactable. */
 	UFUNCTION(BlueprintPure, Category = "PikminSquad|Throw")
@@ -840,6 +851,11 @@ private:
 	UFUNCTION()
 	void OnPlayerRushActorHit(AActor* SelfActor, AActor* OtherActor, FVector NormalImpulse, const FHitResult& Hit);
 
+	// Inside UMinionSquadComponent (private:)
+	void ResolveWhipHandComponents();
+
+	TWeakObjectPtr<USceneComponent> HandAnchorTargets[2];
+	
 	UPROPERTY(Transient)
 	TObjectPtr<USphereComponent> AvoidanceSphere;
 
